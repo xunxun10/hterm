@@ -208,6 +208,7 @@
       processNextSshLink();
     }
     var match = (App.connections || []).find(function (c) {
+      if ((c.protocol || 'ssh') !== 'ssh') return false;
       return String(c.host) === t.host && Number(c.port) === t.port && (!t.username || c.username === t.username);
     });
     var targetText = (t.username ? t.username + '@' : '') + t.host + ':' + t.port;
@@ -447,6 +448,10 @@
     return 3;
   }
 
+  function connSearchText(c) {
+    return [c.name, c.host, c.username, c.group, c.domain, c.port, protocolLabel(c), connTarget(c), hostLastSegment(c.host)].join(' ').toLowerCase();
+  }
+
   function filterConnectionsByQuery(query) {
     var raw = String(query || '').trim().toLowerCase();
     var tokens = raw ? raw.split(/\s+/).filter(Boolean) : [];
@@ -456,8 +461,7 @@
     if (!tokens.length) return list;
     var matched = [];
     list.forEach(function (c) {
-      var hay = [c.name, c.host, c.username, c.group, c.port,
-        (c.username || '') + '@' + (c.host || '') + ':' + (c.port || '')].join(' ').toLowerCase();
+      var hay = connSearchText(c);
       if (!tokens.every(function (tok) { return hay.indexOf(tok) >= 0; })) return;
       var rank = 0;
       tokens.forEach(function (tok) {
@@ -522,13 +526,17 @@
     }
     items.forEach(function (c, idx) {
       var open = connHasOpenTab(c);
+      var proto = connProtocol(c);
       var item = el('button', {
         className: 'conn-filter-item' + (idx === f.activeIndex ? ' active' : ''),
         type: 'button', role: 'option', dataset: { connId: c.id }
       }, [
         el('span', { className: 'conn-filter-main' }, [
-          el('span', { className: 'conn-filter-name', text: c.name || c.host }),
-          el('span', { className: 'conn-filter-sub mono', text: c.username + '@' + c.host + ':' + c.port })
+          el('span', { className: 'conn-filter-name' }, [
+            el('span', { className: 'proto-chip proto-' + proto, text: protocolLabel(c) }),
+            el('span', { text: c.name || c.host })
+          ]),
+          el('span', { className: 'conn-filter-sub mono', text: connTarget(c) })
         ]),
         el('span', { className: 'conn-filter-meta' }, [
           c.group ? el('span', { className: 'mini-chip', text: c.group }) : null,
@@ -555,7 +563,7 @@
     var existing = null;
     App.tabs.forEach(function (t) { if (t.type === 'term' && t.connectionId === c.id) existing = t; });
     if (existing) { App.activateTab(existing.id); return; }
-    openTerminal(c);
+    openConnection(c);
   }
 
   function positionConnFilter() {
@@ -1157,8 +1165,8 @@
 
       el('div', { className: 'settings-block-title', text: '快速上手' }),
       el('div', { className: 'settings-card help-steps' }, [
-        helpStep('1', '新建连接', '点击左上角“+ 新建”，填写主机、端口、用户名，并选择密码、使用其他主机密码、私钥文件或 ssh-agent 认证方式。'),
-        helpStep('2', '打开终端', '点击侧栏中的连接即可打开 SSH 终端，支持多标签会话；标签栏右侧的搜索过滤框可按名称、主机、用户名或分组快速过滤并打开/切换连接；连接项右侧的 ↗ 按钮可以使用系统终端打开。'),
+        helpStep('1', '新建连接', '点击左上角“+ 新建”，在“连接类型”中选择 SSH、VNC 或远程桌面，填写主机、端口、用户名并按需填写密码。SSH 可选择密码、使用其他主机密码、私钥文件或 ssh-agent 认证方式；VNC 与远程桌面使用密码认证。'),
+        helpStep('2', '打开连接', '点击侧栏中的连接即可打开：SSH 打开终端标签，VNC 打开独立 VNC 窗口，远程桌面在 Windows 调用系统 mstsc.exe、在 Linux 打开内置远程桌面窗口。标签栏右侧的搜索过滤框可按名称、主机、用户名、分组或连接类型快速过滤并打开连接；SSH 连接右键菜单还提供文件传输与系统终端入口。'),
         helpStep('3', '传输文件', '点击标签栏右侧的 ⇅ 文件传输图标（或右键标签选择“文件传输”），面板会展开在终端下方并同步当前目录；勾选文件或文件夹（可全选）后点击“下载所选”批量下载，或右键文件/目录选择“下载”；右键任一位置的“上传…”会打开本地选择器，可同时勾选多个文件和文件夹后上传。'),
         helpStep('4', '管理传输', '底部“传输队列”一行会直接显示当前进度与最新信息，点击该行可弹出详情弹框，查看全部任务、取消或重试并处理同名文件冲突。'),
         helpStep('5', '极简模式', '点击顶部最右侧的极简模式图标按钮后隐藏顶部栏与左侧连接列表，只保留标签栏及以下区域；可用标签栏右侧的搜索过滤框、⇅ 文件传输图标、“⋯”菜单（设置、安全设置、锁定、日志）以及标签栏最右侧的极简模式图标按钮（退出极简）继续操作。极简状态重启后仍会保留。')
@@ -1226,7 +1234,7 @@
           el('div', { className: 'about-tagline', text: '简洁的 SSH 终端与文件传输工具' })
         ])
       ]),
-      el('p', { className: 'about-desc', text: 'HTerm 将多标签 SSH 终端与远端 SFTP 文件传输整合在同一个窗口中。连接配置与密码由主进程加密保存，支持系统安全存储、设备绑定自动解锁和主密码。' }),
+      el('p', { className: 'about-desc', text: 'HTerm 将多标签 SSH 终端、远端 SFTP 文件传输、VNC 与远程桌面整合在同一个应用中。连接配置与密码由主进程加密保存，支持系统安全存储、设备绑定自动解锁和主密码。' }),
       el('div', { className: 'settings-card' }, [
         el('div', { className: 'kv-list' }, [
           settingsKvRow('版本', 'v' + version, false),
@@ -1306,7 +1314,39 @@
     renderWelcome();
   }
 
+  function connProtocol(c) {
+    var p = c && c.protocol;
+    return p === 'vnc' || p === 'rdp' ? p : 'ssh';
+  }
+
+  function protocolLabel(c) {
+    var p = connProtocol(c);
+    if (p === 'vnc') return 'VNC';
+    if (p === 'rdp') return 'RDP';
+    return 'SSH';
+  }
+
+  function connTarget(c) {
+    if (!c) return '';
+    var user = c.username ? (c.domain ? c.domain + '\\' + c.username : c.username) + '@' : '';
+    return user + (c.host || '') + ':' + (c.port || 22);
+  }
+
+  function connDisplayName(c) {
+    return (c && (c.name || c.host)) || '';
+  }
+
+  function supportsRdp() {
+    var p = App.appInfo && App.appInfo.platform;
+    return p === 'linux' || p === 'win32';
+  }
+
+  function isWindowsPlatform() {
+    return !!(App.appInfo && App.appInfo.platform === 'win32');
+  }
+
   function authLabel(c) {
+    if (connProtocol(c) !== 'ssh') return c && c.passwordFrom ? '共用密码' : '密码';
     var authType = c && c.authType;
     if (authType === 'key') return '密钥';
     if (authType === 'agent') return 'Agent';
@@ -1317,7 +1357,8 @@
     var q = App._searchText;
     return App.connections.filter(function (c) {
       if (!q) return true;
-      return (c.name + ' ' + c.host + ' ' + c.username + ' ' + (c.group || '')).toLowerCase().indexOf(q) >= 0;
+      var hay = [c.name, c.host, c.username, c.group || '', c.domain || '', protocolLabel(c), connTarget(c)].join(' ').toLowerCase();
+      return hay.indexOf(q) >= 0;
     });
   }
 
@@ -1424,9 +1465,19 @@
       });
       menuEl.appendChild(btn);
     }
+    var proto = connProtocol(c);
     addItem('✎', '编辑连接', function () { openConnectionDialog(c); });
-    addItem('⇅', '文件传输', function () { App.openSftpTab(c, ''); });
-    addItem('↗', '用系统终端打开', function () { openExternalTerminal(c); });
+    if (proto === 'ssh') {
+      addItem('⇅', '文件传输', function () { App.openSftpTab(c, ''); });
+      addItem('↗', '用系统终端打开', function () { openExternalTerminal(c); });
+    } else if (proto === 'vnc') {
+      addItem('V', '打开 VNC', function () { App.openVncConnection(c); });
+    } else if (proto === 'rdp') {
+      if (supportsRdp()) addItem('R', isWindowsPlatform() ? '用系统远程桌面打开' : '打开远程桌面', function () { App.openRdpConnection(c); });
+      else addItem('R', '当前系统不支持远程桌面', function () {
+        UI.toast('当前系统暂不支持内置远程桌面（Linux 内置，Windows 调用系统 mstsc）', 'info', 3600);
+      });
+    }
     document.body.appendChild(menuEl);
     var mr = menuEl.getBoundingClientRect();
     var vw = window.innerWidth, vh = window.innerHeight;
@@ -1494,7 +1545,7 @@
     if (!App.connections.length) {
       list.appendChild(el('div', { className: 'sidebar-empty' }, [
         el('div', { className: 'sidebar-empty-title', text: '还没有连接' }),
-        el('div', { className: 'sidebar-empty-text', text: '新建一个 SSH 连接，支持密码、私钥或 ssh-agent。' }),
+        el('div', { className: 'sidebar-empty-text', text: '新建一个 SSH / VNC / 远程桌面连接。' }),
         el('button', { className: 'btn btn-primary btn-sm', type: 'button', text: '新建连接', onclick: function () { openConnectionDialog(null); } })
       ]));
       return;
@@ -1537,21 +1588,25 @@
       else delete App.selectedConnIds[c.id];
       renderSidebar();
     });
+    var proto = connProtocol(c);
     var item = el('div', {
       className: 'conn-item' + (selected ? ' selected' : ''),
       tabindex: '0', dataset: { id: c.id }, 'aria-haspopup': 'menu',
-      title: App.selectMode ? '点击选择：' + c.name : '打开终端：' + c.name + '（右键更多操作）'
+      title: App.selectMode ? '点击选择：' + (c.name || c.host) : '打开连接：' + (c.name || c.host) + '（右键更多操作）'
     }, [
       check,
       el('div', { className: 'conn-main' }, [
-        el('div', { className: 'conn-name', text: c.name || c.host }),
-        el('div', { className: 'conn-sub mono', text: c.username + '@' + c.host + ':' + c.port })
+        el('div', { className: 'conn-name' }, [
+          el('span', { className: 'proto-chip proto-' + proto, text: protocolLabel(c) }),
+          el('span', { className: 'conn-name-text', text: c.name || c.host })
+        ]),
+        el('div', { className: 'conn-sub mono', text: connTarget(c) })
       ])
     ]);
     item.addEventListener('click', function (e) {
       if (e.target.closest && e.target.closest('.conn-check')) return;
       if (App.selectMode) { toggleConnSelected(c.id); return; }
-      openTerminal(c);
+      openConnection(c);
     });
     item.addEventListener('contextmenu', function (e) {
       e.preventDefault();
@@ -1570,7 +1625,7 @@
       if (e.key === 'Enter' || (App.selectMode && e.key === ' ')) {
         e.preventDefault();
         if (App.selectMode) toggleConnSelected(c.id);
-        else openTerminal(c);
+        else openConnection(c);
       }
     });
     return item;
@@ -1586,11 +1641,16 @@
   function openConnectionDialog(existing, onSaved, prefill, onClosed) {
     if (!App.vaultStatus || App.vaultStatus.locked) { UI.toast('请先解锁保险库', 'info'); return; }
     var isEdit = !!existing;
-    var src = existing || { name: '', group: '', host: '', port: 22, username: '', authType: 'password', privateKeyPath: '', agent: '', rememberPassword: true, rememberPassphrase: true };
+    var src = existing || { name: '', group: '', protocol: 'ssh', domain: '', host: '', port: 22, username: '', authType: 'password', privateKeyPath: '', agent: '', rememberPassword: true, rememberPassphrase: true };
     if (!existing && prefill && typeof prefill === 'object') {
       src.host = prefill.host || '';
       src.port = prefill.port || 22;
       src.username = prefill.username || '';
+    }
+    function defaultPortFor(p) {
+      if (p === 'vnc') return 5900;
+      if (p === 'rdp') return 3389;
+      return 22;
     }
     var fromSshLink = !isEdit && !!prefill;
     var closedBySave = false;
@@ -1604,14 +1664,29 @@
     var errBox = el('div', { className: 'form-error' });
     var groupInput = el('input', { className: 'input', type: 'text', value: src.group || '', placeholder: '例如 生产 / 测试（可选）' });
     var nameInput = el('input', { className: 'input', type: 'text', value: src.name || '', placeholder: '例如 生产服务器（可选）' });
+    var initialProtocol = connProtocol(src);
+    var protocolOptions = [
+      el('option', { value: 'ssh', text: 'SSH（终端与文件传输）' }),
+      el('option', { value: 'vnc', text: 'VNC（远程画面）' })
+    ];
+    if (supportsRdp() || initialProtocol === 'rdp') protocolOptions.push(el('option', { value: 'rdp', text: 'Windows 远程桌面（RDP）' }));
+    var protocolSelect = el('select', { className: 'input' }, protocolOptions);
+    protocolSelect.value = initialProtocol;
+    var protocolField = field('连接类型', protocolSelect);
+    var protocolHint = el('div', { className: 'field-hint protocol-hint' });
+    form.appendChild(el('div', { className: 'form-grid two protocol-row' }, [protocolField]));
+    form.appendChild(protocolHint);
+
     var hostInput = el('input', { className: 'input mono', type: 'text', value: src.host || '', placeholder: 'IP/域名/范围，如 192.168.1.1-30', required: 'required', 'data-autofocus': '' });
-    var portInput = el('input', { className: 'input mono', type: 'number', min: '1', max: '65535', value: String(src.port || 22) });
+    var portInput = el('input', { className: 'input mono', type: 'number', min: '1', max: '65535', value: String(src.port || defaultPortFor(initialProtocol)) });
     var userInput = el('input', { className: 'input mono', type: 'text', value: src.username || '', placeholder: '例如 root', required: 'required' });
+    var userField = field('用户名 *', userInput);
+    var userLabelEl = userField.querySelector('.field-label');
 
     // 第一行主机地址/用户名/端口，第二行认证方式/密码，第三行分组/名称；保持列宽对齐
     form.appendChild(el('div', { className: 'form-grid host-grid' }, [
       field('主机地址 *', hostInput),
-      field('用户名 *', userInput),
+      userField,
       field('端口', portInput)
     ]));
     var hostHint = el('div', { className: 'field-hint host-range-hint' });
@@ -1623,6 +1698,7 @@
     // 认证方式与密码区
     var passwordCandidates = (App.connections || []).filter(function (x) {
       if (x.id === src.id) return false;
+      if (connProtocol(x) !== 'ssh') return false;
       if ((x.authType || 'password') !== 'password') return false;
       return !!x.hasPassword || (isEdit && x.id === src.passwordFrom);
     });
@@ -1653,10 +1729,14 @@
       shareSelect,
       shareHintEl
     ]);
+    var authField = field('认证方式', authSelect);
+    var domainInput = el('input', { className: 'input mono', type: 'text', value: src.domain || '', placeholder: '可选，例如 CONTOSO' });
+    var domainField = field('域（可选）', domainInput);
     var authRow = el('div', { className: 'form-grid two auth-row' }, [
-      field('认证方式', authSelect),
+      authField,
       pwdField,
-      shareField
+      shareField,
+      domainField
     ]);
     form.appendChild(authRow);
     var rememberPwd = el('input', { type: 'checkbox' });
@@ -1709,36 +1789,88 @@
     form.appendChild(errBox);
 
     function updateAuthSections() {
-      var t = authSelect.value;
+      var proto = protocolSelect.value;
+      var isSsh = proto === 'ssh';
+      var t = isSsh ? authSelect.value : 'password';
       var isPassword = t === 'password';
-      var isShare = t === 'share';
-      pwdField.classList.toggle('hidden', !isPassword);
+      var isShare = isSsh && t === 'share';
+      var isRdp = proto === 'rdp';
+      var isVnc = proto === 'vnc';
+      var isWinRdp = isRdp && isWindowsPlatform();
+      authField.classList.toggle('hidden', !isSsh);
+      pwdField.classList.toggle('hidden', !isPassword || isWinRdp);
       shareField.classList.toggle('hidden', !isShare);
-      authRow.classList.toggle('single-col', t === 'key' || t === 'agent');
-      pwdSection.classList.toggle('hidden', !isPassword);
-      keySection.classList.toggle('hidden', t !== 'key');
-      agentSection.classList.toggle('hidden', t !== 'agent');
-      if (isPassword) {
-        if (isEdit && src.passwordFrom) pwdInput.placeholder = '输入新密码以解除共用（留空则不保存）';
-        else if (isEdit && src.hasPassword) pwdInput.placeholder = '已保存密码，留空则保持不变';
-        else pwdInput.placeholder = '输入密码';
-        pwdHint.textContent = (isEdit && src.passwordFrom)
-          ? '已解除与其他主机的密码共用；如需单独保存密码，请在“密码”中输入新密码。'
-          : '不勾选“保存”时，每次连接都会弹窗询问密码，密码只用于本次连接。';
-      }
-      if (isShare) {
-        shareHintEl.textContent = (isEdit && linkedSource)
-          ? '共用「' + linkedName + '」密码，来源修改后自动同步；不单独保存本连接密码。'
-          : '共用所选主机密码，来源修改后自动同步；不单独保存本连接密码。';
+      domainField.classList.toggle('hidden', !isRdp);
+      authRow.classList.toggle('single-col', (!isSsh) ? (isVnc || isWinRdp) : (t === 'key' || t === 'agent'));
+      pwdSection.classList.toggle('hidden', !isPassword || isWinRdp);
+      keySection.classList.toggle('hidden', !isSsh || t !== 'key');
+      agentSection.classList.toggle('hidden', !isSsh || t !== 'agent');
+      userInput.required = !isVnc;
+      userInput.placeholder = isVnc ? '可选（VNC 通常只使用密码）' : (isRdp ? '远程桌面用户名' : '例如 root');
+      userLabelEl.textContent = isVnc ? '用户名（可选）' : '用户名 *';
+      if (isSsh) {
+        if (isPassword) {
+          if (isEdit && src.passwordFrom) pwdInput.placeholder = '输入新密码以解除共用（留空则不保存）';
+          else if (isEdit && src.hasPassword) pwdInput.placeholder = '已保存密码，留空则保持不变';
+          else pwdInput.placeholder = '输入密码';
+          pwdHint.textContent = (isEdit && src.passwordFrom)
+            ? '已解除与其他主机的密码共用；如需单独保存密码，请在“密码”中输入新密码。'
+            : '不勾选“保存”时，每次连接都会弹窗询问密码，密码只用于本次连接。';
+        }
+        if (isShare) {
+          shareHintEl.textContent = (isEdit && linkedSource)
+            ? '共用「' + linkedName + '」密码，来源修改后自动同步；不单独保存本连接密码。'
+            : '共用所选主机密码，来源修改后自动同步；不单独保存本连接密码。';
+        }
+      } else if (isWinRdp) {
+        pwdHint.textContent = '';
+      } else {
+        if (isEdit && src.hasPassword) pwdInput.placeholder = '已保存密码，留空则保持不变';
+        else pwdInput.placeholder = isVnc ? '输入 VNC 密码（如服务器无需密码可留空）' : '输入远程桌面密码';
+        pwdHint.textContent = isVnc
+          ? '不勾选“保存”时，每次连接会在 VNC 服务器要求认证时询问密码，密码只用于本次连接。'
+          : '不勾选“保存”时，每次打开远程桌面会询问密码，密码只用于本次连接。';
       }
     }
+    function updateProtocolSections(prevProtocol) {
+      var proto = protocolSelect.value;
+      if (prevProtocol && prevProtocol !== proto) {
+        var curPort = parseInt(portInput.value, 10);
+        if (!portInput.value || curPort === defaultPortFor(prevProtocol)) portInput.value = String(defaultPortFor(proto));
+      }
+      protocolHint.textContent = proto === 'vnc'
+        ? 'VNC 远程画面，默认端口 5900，支持密码加密保存到保险库。'
+        : (proto === 'rdp'
+          ? (isWindowsPlatform()
+            ? 'Windows 远程桌面，默认端口 3389；将调用系统自带 mstsc.exe 打开独立窗口，登录密码由系统远程桌面提示输入。'
+            : 'Windows 远程桌面，默认端口 3389；Linux 版本内置远程桌面（无需安装 xfreerdp）。')
+          : 'SSH 终端与文件传输，默认端口 22，支持密码、密钥与 ssh-agent 认证。');
+      updateAuthSections();
+      applyHostPreview();
+      if (proto === 'ssh') refreshHostPreview();
+    }
     authSelect.addEventListener('change', updateAuthSections);
+    protocolSelect.addEventListener('change', function () {
+      var prev = protocolSelect.dataset.prev || initialProtocol;
+      protocolSelect.dataset.prev = protocolSelect.value;
+      updateProtocolSections(prev);
+    });
+    protocolSelect.dataset.prev = initialProtocol;
     updateAuthSections();
 
     var HOST_HINT_DEFAULT = '主机地址支持范围写法，如 192.168.1.1-30（从 192.168.1.1 到 192.168.1.30），保存时自动创建多个连接。';
     var hostPreview = { count: 0, hosts: [], error: '' };
     var previewSeq = 0;
     function applyHostPreview() {
+      var proto = protocolSelect.value;
+      if (proto !== 'ssh') {
+        hostHint.classList.remove('error');
+        hostHint.textContent = proto === 'vnc'
+          ? 'VNC 连接默认端口 5900，仅支持单个主机地址。'
+          : '远程桌面连接默认端口 3389，仅支持单个主机地址。';
+        if (saveBtn) saveBtn.textContent = isEdit ? '保存修改' : '保存连接';
+        return;
+      }
       var isRangeError = !!hostPreview.error;
       hostHint.classList.toggle('error', isRangeError);
       if (isRangeError) {
@@ -1761,6 +1893,7 @@
       }
     }
     var refreshHostPreview = debounce(async function () {
+      if (protocolSelect.value !== 'ssh') { hostPreview = { count: 0, hosts: [], error: '' }; applyHostPreview(); return; }
       var raw = hostInput.value.trim();
       var seq = ++previewSeq;
       if (!raw) { hostPreview = { count: 0, hosts: [], error: '' }; applyHostPreview(); return; }
@@ -1779,24 +1912,27 @@
 
     async function save() {
       errBox.textContent = '';
-      var authChoice = authSelect.value;
+      var protocol = protocolSelect.value;
+      var authChoice = protocol === 'ssh' ? authSelect.value : 'password';
       var effectiveAuth = authChoice === 'share' ? 'password' : authChoice;
       var profile = {
         id: isEdit ? src.id : undefined,
         name: nameInput.value.trim(), group: groupInput.value.trim(),
+        protocol: protocol,
+        domain: protocol === 'rdp' ? domainInput.value.trim() : '',
         host: hostInput.value.trim(), port: parseInt(portInput.value, 10),
         username: userInput.value.trim(), authType: effectiveAuth,
         privateKeyPath: keyInput.value.trim(), agent: agentInput.value.trim(),
         rememberPassword: rememberPwd.checked, rememberPassphrase: rememberPass.checked
       };
       if (!profile.host) { errBox.textContent = '请输入主机地址'; hostInput.focus(); return; }
-      if (!profile.username) { errBox.textContent = '请输入用户名'; userInput.focus(); return; }
+      if (!profile.username && protocol !== 'vnc') { errBox.textContent = '请输入用户名'; userInput.focus(); return; }
       if (!Number.isInteger(profile.port) || profile.port < 1 || profile.port > 65535) { errBox.textContent = '端口必须在 1-65535 之间'; portInput.focus(); return; }
       if (effectiveAuth === 'key' && !profile.privateKeyPath) { errBox.textContent = '私钥认证需要填写私钥文件路径'; keyInput.focus(); return; }
       if (/^-/.test(profile.host) || /^-/.test(profile.username)) { errBox.textContent = '主机名和用户名不能以 - 开头'; return; }
       var secretUpdate = {};
       if (effectiveAuth === 'password') {
-        if (authChoice === 'share') {
+        if (protocol === 'ssh' && authChoice === 'share') {
           if (!shareSelect.value) { errBox.textContent = '请选择要共用密码的来源主机'; shareSelect.focus(); return; }
           profile.passwordFrom = shareSelect.value;
         } else {
@@ -1855,7 +1991,7 @@
       }
     });
     if (!isEdit) delBtn.style.display = 'none';
-    applyHostPreview();
+    updateProtocolSections(initialProtocol);
   }
 
   // ==================== 标签与工作区 ====================
@@ -1972,16 +2108,123 @@
     }
   }
 
+  function openConnection(c) {
+    if (!c) return;
+    var proto = connProtocol(c);
+    if (proto === 'vnc') App.openVncConnection(c);
+    else if (proto === 'rdp') App.openRdpConnection(c);
+    else openTerminal(c);
+  }
+
+  App.openConnection = openConnection;
+
   App.openTerminalById = function (id) {
     var c = App.connections.find(function (x) { return x.id === id; });
     if (!c) { UI.toast('连接不存在', 'error'); return; }
-    openTerminal(c);
+    openConnection(c);
   };
 
   function openTerminal(c) {
     if (!App.vaultStatus || App.vaultStatus.locked) { UI.toast('请先解锁保险库', 'info'); return; }
     App.terminalTabs.open(c);
   }
+
+  App.openVncConnection = async function (c) {
+    if (!App.vaultStatus || App.vaultStatus.locked) { UI.toast('请先解锁保险库', 'info'); return; }
+    if (!c || connProtocol(c) !== 'vnc') { UI.toast('该连接不是 VNC 连接', 'error'); return; }
+    var secret = null;
+    if (!c.hasPassword) {
+      var activeRes = await call('remote:vnc-open', { connectionId: c.id, checkExisting: true });
+      if (activeRes.ok && activeRes.data && activeRes.data.reused) return;
+      if (!activeRes.ok) { UI.toast((activeRes.error && activeRes.error.message) || '打开 VNC 窗口失败', 'error'); return; }
+      var val = await UI.secretDialog({
+        title: '输入 VNC 密码',
+        label: '密码',
+        placeholder: connTarget(c),
+        hint: '如 VNC 服务器无需密码可留空；密码仅用于本次连接，如需保存请在“编辑连接”中设置。'
+      });
+      if (val === null) return;
+      secret = { password: val };
+    }
+    var res = await call('remote:vnc-open', { connectionId: c.id, secret: secret });
+    if (res.ok) return;
+    UI.toast((res.error && res.error.message) || '打开 VNC 窗口失败', 'error');
+  };
+
+  App.openRdpConnection = async function (c, secret) {
+    if (!App.vaultStatus || App.vaultStatus.locked) { UI.toast('请先解锁保险库', 'info'); return; }
+    if (!c || connProtocol(c) !== 'rdp') { UI.toast('该连接不是远程桌面连接', 'error'); return; }
+    if (!supportsRdp()) {
+      UI.toast('当前系统暂不支持内置远程桌面（Linux 内置，Windows 调用系统 mstsc）', 'info', 3600);
+      return;
+    }
+    if (isWindowsPlatform()) {
+      var winRes = await call('remote:rdp-open', { connectionId: c.id });
+      if (winRes.ok) {
+        UI.toast('已调用系统远程桌面（mstsc）打开 ' + connTarget(c), 'success', 3200);
+        return;
+      }
+      UI.toast((winRes.error && winRes.error.message) || '启动系统远程桌面失败', 'error');
+      return;
+    }
+    var pwdSecret = secret || null;
+    if (!pwdSecret && !c.hasPassword) {
+      var activeRes = await call('remote:rdp-open', { connectionId: c.id, checkExisting: true });
+      if (activeRes.ok && activeRes.data && activeRes.data.reused) return;
+      if (!activeRes.ok) { UI.toast((activeRes.error && activeRes.error.message) || '打开远程桌面失败', 'error'); return; }
+      var val = await UI.secretDialog({
+        title: '输入远程桌面密码',
+        label: '密码',
+        placeholder: (c.domain ? c.domain + '\\' : '') + (c.username || '') + '@' + c.host + ':' + c.port,
+        hint: '密码仅用于本次远程桌面连接；如需保存请在“编辑连接”中设置。'
+      });
+      if (val === null) return;
+      pwdSecret = { password: val };
+    }
+    var res = await call('remote:rdp-open', { connectionId: c.id, secret: pwdSecret });
+    if (res.ok) return;
+    var err = res.error || {};
+    if (err.code === 'AUTH_REQUIRED') {
+      var val2 = await UI.secretDialog({
+        title: '输入远程桌面密码',
+        label: '密码',
+        placeholder: (c.domain ? c.domain + '\\' : '') + (c.username || '') + '@' + c.host + ':' + c.port
+      });
+      if (val2 === null) return;
+      pwdSecret = { password: val2 };
+      res = await call('remote:rdp-open', { connectionId: c.id, secret: pwdSecret });
+      if (res.ok) return;
+      err = res.error || {};
+    }
+    if (err.code === 'RDP_CERT_UNKNOWN' || err.code === 'RDP_CERT_CHANGED') {
+      var d = err.details || {};
+      var changed = err.code === 'RDP_CERT_CHANGED';
+      var detailLines = [
+        'SHA-256: ' + (d.fingerprint256 || '—'),
+        changed && d.previousFingerprint256 ? '之前信任: ' + d.previousFingerprint256 : '',
+        '主题: ' + (d.subject || '—'),
+        '颁发者: ' + (d.issuer || '—'),
+        '有效期: ' + (d.validFrom || '—') + ' 至 ' + (d.validTo || '—')
+      ].filter(Boolean);
+      if (changed) detailLines.push('', '证书变化可能是服务器重装或更换证书，也可能存在中间人攻击；请核对指纹后再决定是否信任。');
+      var ok = await UI.confirmDialog({
+        title: changed ? '远程桌面证书已变化' : '确认远程桌面证书',
+        message: (changed ? '远程桌面服务器 ' : '首次连接远程桌面 ') + (d.host || c.host) + ':' + (d.port || c.port) + (changed ? ' 的证书与之前信任的不一致' : '，请核对服务器证书指纹'),
+        detail: detailLines.join('\n'),
+        confirmText: changed ? '替换信任并连接' : '信任并连接',
+        danger: changed
+      });
+      if (!ok) return;
+      var retryRes = await call('remote:rdp-open', {
+        connectionId: c.id, secret: pwdSecret,
+        trustHost: !changed, replaceCert: changed
+      });
+      if (retryRes.ok) return;
+      UI.toast((retryRes.error && retryRes.error.message) || '打开远程桌面失败', 'error');
+      return;
+    }
+    UI.toast(err.message || '打开远程桌面失败', 'error');
+  };
 
   App.openSftpTab = function (c, sessionId, remotePath) {
     if (!App.vaultStatus || App.vaultStatus.locked) { UI.toast('请先解锁保险库', 'info'); return; }
@@ -2059,9 +2302,9 @@
     var locked = !App.vaultStatus || App.vaultStatus.locked;
     var hero = el('section', { className: 'welcome-hero' }, [
       el('div', { className: 'hero-copy' }, [
-        el('div', { className: 'eyebrow', text: 'SSH TERMINAL · SFTP TRANSFER' }),
+        el('div', { className: 'eyebrow', text: 'SSH · SFTP · VNC · REMOTE DESKTOP' }),
         el('h1', { text: '连接远程服务器，像在本地一样顺手。' }),
-        el('p', { className: 'hero-sub', text: 'HTerm 把 SSH 终端与远端 SFTP 文件传输放在同一个窗口里。连接配置与密码在主进程的加密保险库中保存，启动时解密，已保存的明文不会返回界面。' }),
+        el('p', { className: 'hero-sub', text: 'HTerm 把 SSH 终端、远端 SFTP 文件传输、VNC 与远程桌面放在同一个应用里。连接配置与密码在主进程的加密保险库中保存，启动时解密，已保存的明文不会返回界面。' }),
         el('div', { className: 'hero-actions' }, [
           el('button', { className: 'btn btn-primary', type: 'button', text: '+ 新建连接', disabled: locked, onclick: function () { openConnectionDialog(null); } }),
           el('button', { className: 'btn', type: 'button', text: '保险库与安全设置', disabled: locked, onclick: openSecurityModal })
@@ -2088,7 +2331,8 @@
     var features = el('section', { className: 'feature-grid' }, [
       featureCard('>_', '集成终端', '多标签 SSH 会话，基于 xterm.js 渲染，支持 256 色、复制粘贴、自适应窗口大小和断线重连；标签栏右侧提供连接过滤搜索与文件传输图标，并可切换只保留标签及以下区域的极简模式。'),
       featureCard('⇅', '远端 SFTP', '只显示远端目录，默认显示隐藏文件，支持勾选/全选多选下载与右键上传/下载，冲突统一弹窗询问，并支持面包屑路径、递归目录、传输队列和进度显示。'),
-      featureCard('◆', '加密保险库', '凭据保存在主进程管理的 AES-256-GCM 保险库中，支持系统安全存储、设备自动解锁或主密码。')
+      featureCard('V', 'VNC 远程画面', '独立 VNC 窗口，内置 noVNC 客户端（无需安装额外软件），支持密码保存、剪贴板粘贴、重连与全屏。'),
+      featureCard('R', '远程桌面', 'Windows 直接调用系统自带的 mstsc.exe；Linux 版本内置 IronRDP（WebAssembly，无需安装 xfreerdp），支持 TLS 证书指纹确认、全屏和重连。')
     ]);
     body.appendChild(features);
 
@@ -2140,16 +2384,26 @@
     }).slice(0, 6);
     var list = el('div', { className: 'recent-list' });
     recent.forEach(function (c) {
+      var proto = connProtocol(c);
+      var actions = [];
+      if (proto === 'ssh') {
+        actions.push(el('button', { className: 'btn btn-sm btn-primary-ghost', type: 'button', text: '终端', onclick: function () { openTerminal(c); } }));
+        actions.push(el('button', { className: 'btn btn-sm', type: 'button', text: '文件', onclick: function () { App.openSftpTab(c, ''); } }));
+      } else if (proto === 'vnc') {
+        actions.push(el('button', { className: 'btn btn-sm btn-primary-ghost', type: 'button', text: 'VNC', onclick: function () { App.openVncConnection(c); } }));
+      } else {
+        actions.push(el('button', { className: 'btn btn-sm btn-primary-ghost', type: 'button', text: '桌面', onclick: function () { App.openRdpConnection(c); } }));
+      }
+      actions.push(el('button', { className: 'icon-btn', type: 'button', title: '编辑连接', text: '✎', onclick: function () { openConnectionDialog(c); } }));
       list.appendChild(el('div', { className: 'recent-item' }, [
         el('div', { className: 'recent-main' }, [
-          el('div', { className: 'recent-name', text: c.name || c.host }),
-          el('div', { className: 'recent-sub mono', text: c.username + '@' + c.host + ':' + c.port + ' · ' + authLabel(c) })
+          el('div', { className: 'recent-name' }, [
+            el('span', { className: 'proto-chip proto-' + proto, text: protocolLabel(c) }),
+            el('span', { text: c.name || c.host })
+          ]),
+          el('div', { className: 'recent-sub mono', text: connTarget(c) + ' · ' + authLabel(c) })
         ]),
-        el('div', { className: 'recent-actions' }, [
-          el('button', { className: 'btn btn-sm btn-primary-ghost', type: 'button', text: '终端', onclick: function () { openTerminal(c); } }),
-          el('button', { className: 'btn btn-sm', type: 'button', text: '文件', onclick: function () { App.openSftpTab(c, ''); } }),
-          el('button', { className: 'icon-btn', type: 'button', title: '编辑连接', text: '✎', onclick: function () { openConnectionDialog(c); } })
-        ])
+        el('div', { className: 'recent-actions' }, actions)
       ]));
     });
     return list;

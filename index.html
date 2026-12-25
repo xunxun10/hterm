@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>HTerm · SSH 终端与文件传输</title>
+  <title>HTerm · SSH / SFTP / VNC / 远程桌面</title>
   <link rel="stylesheet" href="lib/xterm/xterm.css">
   <link rel="stylesheet" href="res/app.css">
 </head>
@@ -15,7 +15,7 @@
         <img class="brand-logo" src="res/img/hterm.png" alt="HTerm">
         <div class="brand-text">
           <div class="brand-name">HTerm</div>
-          <div class="brand-sub">SSH 终端与文件传输</div>
+          <div class="brand-sub">SSH · SFTP · VNC · 远程桌面</div>
         </div>
       </div>
       <div class="header-actions">
@@ -43,7 +43,7 @@
         <div class="sidebar-head">
           <div>
             <div class="sidebar-title">连接</div>
-            <div class="sidebar-sub">已保存的 SSH 主机</div>
+            <div class="sidebar-sub">SSH / VNC / 远程桌面主机</div>
           </div>
           <div class="sidebar-head-actions">
             <button class="btn btn-ghost btn-sm" id="btn-select-conn" type="button" title="多选并批量删除连接">多选</button>
@@ -56,7 +56,7 @@
         </div>
         <div class="sidebar-controls">
           <div class="search-wrap">
-            <input class="input search-input" id="conn-search" type="search" placeholder="搜索名称、主机、用户或分组" autocomplete="off" spellcheck="false">
+            <input class="input search-input" id="conn-search" type="search" placeholder="搜索名称、主机、用户、分组或类型" autocomplete="off" spellcheck="false">
           </div>
           <div class="select-bar hidden" id="conn-select-bar">
             <button class="btn btn-ghost btn-sm" id="btn-select-all" type="button">全选</button>

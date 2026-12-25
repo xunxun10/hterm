@@ -4,6 +4,8 @@ const { app, BrowserWindow, ipcMain, dialog, Menu, shell, clipboard, safeStorage
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
+const childProcess = require('child_process');
 const { Vault } = require('./module/vault');
 const { KnownHosts } = require('./module/known_hosts');
 const { SshSessionManager, defaultAgentPath } = require('./module/ssh_session');
@@ -16,6 +18,9 @@ const MyLog = require('./util/my_log');
 const { rjoin, rdirname, rbasename, safeLocalName } = require('./util/path_util');
 const { openSystemTerminal } = require('./util/system_terminal');
 const { extractSshLinks } = require('./module/ssh_url');
+const { RemoteBridgeManager } = require('./module/remote_bridge');
+const rdpProxy = require('./module/rdp_proxy');
+const { RdpTrustStore } = require('./module/rdp_trust');
 
 const APP_NAME = 'HTerm';
 const GITHUB_URL = 'https://github.com/xunxun10/hterm';
@@ -37,6 +42,11 @@ var vault = null;
 var knownHosts = null;
 var sessions = null;
 var transfers = null;
+var remoteBridges = null;
+var rdpTrust = null;
+var rdpSessions = new Map();
+var vncSessions = new Map();
+var rdpTempFiles = new Set();
 var isQuitting = false;
 var confirmedQuit = false;
 var handlers = {};
@@ -283,6 +293,9 @@ wrap('vault:unlock-auto', async function () {
 wrap('vault:lock', async function () {
   ensureVault();
   if (transfers) transfers.cancelAll();
+  closeAllRdpSessions();
+  closeAllVncWindows();
+  if (remoteBridges) remoteBridges.closeAll();
   if (sessions) sessions.disconnectAll();
   return vault.lock();
 });
@@ -484,6 +497,413 @@ wrap('ssh:session-release', async function (p) {
   return sessions.releaseSession(stringArg(p.sessionId, '会话 ID'), stringArg(p.holdId, '持有令牌'));
 });
 
+// ==================== VNC / 远程桌面（Linux） ====================
+
+function vncSessionForSender(event) {
+  if (!event || !event.sender) return null;
+  var found = null;
+  vncSessions.forEach(function (s) {
+    if (found) return;
+    if (s.window && !s.window.isDestroyed() && s.window.webContents === event.sender) found = s;
+  });
+  return found;
+}
+
+function closeAllVncWindows() {
+  var list = Array.from(vncSessions.values());
+  vncSessions.clear();
+  list.forEach(function (s) {
+    try { if (s.bridgeSessionId && remoteBridges) remoteBridges.closeSession(s.bridgeSessionId); } catch (e) {}
+    try { if (s.window && !s.window.isDestroyed()) s.window.destroy(); } catch (e) {}
+  });
+}
+
+function vncWindowConfig(session) {
+  var cfg = session.config;
+  return {
+    wsUrl: cfg.wsUrl,
+    password: cfg.password,
+    username: cfg.username || '',
+    host: cfg.host,
+    port: cfg.port,
+    name: cfg.name || '',
+    destination: rdpProxy.formatHostPort(cfg.host, cfg.port)
+  };
+}
+
+wrap('remote:vnc-open', async function (p) {
+  ensureUnlocked();
+  var connId = stringArg(p.connectionId, '连接 ID');
+  var conn = vault.getConnectionForConnect(connId);
+  var profile = conn.profile || {};
+  if ((profile.protocol || 'ssh') !== 'vnc') throw new AppError('INVALID_PROFILE', '该连接不是 VNC 连接');
+
+  var existing = null;
+  vncSessions.forEach(function (s) {
+    if (!existing && s.connectionId === connId && s.window && !s.window.isDestroyed()) existing = s;
+  });
+  if (existing) {
+    try {
+      if (existing.window.isMinimized()) existing.window.restore();
+      existing.window.show();
+      existing.window.focus();
+    } catch (e) {}
+    return { reused: true };
+  }
+  if (p.checkExisting) return { reused: false };
+
+  var host = String(profile.host || '').trim();
+  var port = parseInt(profile.port, 10) || 5900;
+  if (!host) throw new AppError('INVALID_PROFILE', 'VNC 连接缺少主机地址');
+  var password = '';
+  if (p.secret && typeof p.secret.password === 'string') password = p.secret.password;
+  else if (conn.secret && typeof conn.secret.password === 'string') password = conn.secret.password;
+  var opened = await remoteBridges.openVnc({ host: host, port: port });
+  var sessionId = crypto.randomUUID();
+  var win = new BrowserWindow({
+    width: 1000,
+    height: 720,
+    minWidth: 640,
+    minHeight: 480,
+    title: 'VNC - ' + (profile.name || ((profile.username ? profile.username + '@' : '') + host)),
+    backgroundColor: theme === 'light' ? '#f2f6fb' : '#0a1120',
+    icon: resolveWindowIcon(),
+    show: false,
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload_vnc.js'),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      spellcheck: false
+    }
+  });
+  var session = {
+    id: sessionId,
+    connectionId: connId,
+    window: win,
+    bridgeSessionId: opened.sessionId,
+    config: {
+      wsUrl: opened.wsUrl,
+      password: password,
+      username: profile.username || '',
+      host: host,
+      port: port,
+      name: profile.name || ''
+    }
+  };
+  vncSessions.set(sessionId, session);
+  function cleanup() {
+    var current = vncSessions.get(sessionId);
+    if (!current) return;
+    vncSessions.delete(sessionId);
+    try { if (current.bridgeSessionId && remoteBridges) remoteBridges.closeSession(current.bridgeSessionId); } catch (e) {}
+  }
+  win.on('closed', cleanup);
+  win.once('ready-to-show', function () { try { if (!win.isDestroyed()) win.show(); } catch (e) {} });
+  win.webContents.on('will-navigate', function (e) { e.preventDefault(); });
+  win.webContents.setWindowOpenHandler(function () { return { action: 'deny' }; });
+  win.webContents.on('before-input-event', function (event, input) {
+    if (input.type !== 'keyDown') return;
+    if (input.key === 'F11') {
+      if (!win.isDestroyed()) win.setFullScreen(!win.isFullScreen());
+      event.preventDefault();
+    } else if (!app.isPackaged && input.key === 'F12') {
+      win.webContents.toggleDevTools();
+      event.preventDefault();
+    }
+  });
+  try {
+    await win.loadFile(path.join(__dirname, 'res/remote/vnc.html'));
+  } catch (e) {
+    cleanup();
+    try { if (!win.isDestroyed()) win.destroy(); } catch (err) {}
+    throw new AppError('VNC_WINDOW_FAILED', '打开 VNC 窗口失败：' + ((e && e.message) || e));
+  }
+  MyLog.info('vnc window opened', { connectionId: connId, host: host, port: port });
+  return { opened: true };
+});
+
+wrap('vnc:get-config', async function (p, event) {
+  ensureUnlocked();
+  var s = vncSessionForSender(event);
+  if (!s) throw new AppError('VNC_SESSION_CLOSED', 'VNC 会话已关闭');
+  return vncWindowConfig(s);
+});
+
+wrap('vnc:reconnect', async function (p, event) {
+  ensureUnlocked();
+  var s = vncSessionForSender(event);
+  if (!s) throw new AppError('VNC_SESSION_CLOSED', 'VNC 会话已关闭');
+  if (p && p.secret && typeof p.secret.password === 'string') s.config.password = p.secret.password;
+  if (s.bridgeSessionId && remoteBridges) remoteBridges.closeSession(s.bridgeSessionId);
+  s.bridgeSessionId = '';
+  var opened = await remoteBridges.openVnc({ host: s.config.host, port: s.config.port });
+  s.bridgeSessionId = opened.sessionId;
+  s.config.wsUrl = opened.wsUrl;
+  return vncWindowConfig(s);
+});
+
+wrap('vnc:fullscreen', async function (p, event) {
+  var s = vncSessionForSender(event);
+  if (!s || !s.window || s.window.isDestroyed()) return { fullscreen: false };
+  var next = !s.window.isFullScreen();
+  s.window.setFullScreen(next);
+  return { fullscreen: next };
+});
+
+wrap('vnc:close', async function (p, event) {
+  var s = vncSessionForSender(event);
+  if (s && s.window && !s.window.isDestroyed()) s.window.close();
+  return true;
+});
+
+function rdpSessionForSender(event) {
+  if (!event || !event.sender) return null;
+  var found = null;
+  rdpSessions.forEach(function (s) {
+    if (found) return;
+    if (s.window && !s.window.isDestroyed() && s.window.webContents === event.sender) found = s;
+  });
+  return found;
+}
+
+function rdpCertDetails(info, previousFingerprint) {
+  return {
+    host: info.host,
+    port: info.port,
+    fingerprint256: info.fingerprint256,
+    previousFingerprint256: previousFingerprint || '',
+    subject: info.subject || '',
+    issuer: info.issuer || '',
+    validFrom: info.validFrom || '',
+    validTo: info.validTo || ''
+  };
+}
+
+function closeAllRdpSessions() {
+  var list = Array.from(rdpSessions.values());
+  rdpSessions.clear();
+  list.forEach(function (s) {
+    try { if (s.proxy) s.proxy.close(); } catch (e) {}
+    try { if (s.window && !s.window.isDestroyed()) s.window.destroy(); } catch (e) {}
+  });
+}
+
+function cleanupRdpTempFiles() {
+  rdpTempFiles.forEach(function (file) {
+    try { fs.unlinkSync(file); } catch (e) {}
+  });
+  rdpTempFiles.clear();
+}
+
+function launchWindowsMstsc(profile) {
+  var host = String(profile.host || '').trim();
+  var port = parseInt(profile.port, 10) || 3389;
+  if (!host) throw new AppError('INVALID_PROFILE', '远程桌面连接缺少主机地址');
+  var username = String(profile.username || '').trim();
+  var domain = String(profile.domain || '').trim();
+  if (domain && username && username.indexOf('\\') < 0) username = domain + '\\' + username;
+  var address = host.indexOf(':') >= 0 && host.charAt(0) !== '[' ? '[' + host + ']:' + port : host + ':' + port;
+  var lines = [
+    'full address:s:' + address,
+    'prompt for credentials:i:1',
+    'authentication level:i:2',
+    'enablecredsspsupport:i:1',
+    'screen mode id:i:1',
+    'desktopwidth:i:1280',
+    'desktopheight:i:800',
+    'smart sizing:i:1',
+    'redirectclipboard:i:1'
+  ];
+  if (username) lines.push('username:s:' + username);
+  var tempPath = path.join(os.tmpdir(), 'hterm-rdp-' + crypto.randomUUID() + '.rdp');
+  try {
+    // mstsc 的 .rdp 文件使用带 BOM 的 UTF-16LE 以兼容非 ASCII 用户名/域名
+    var content = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(lines.join('\r\n') + '\r\n', 'utf16le')]);
+    fs.writeFileSync(tempPath, content, { mode: 0o600 });
+  } catch (e) {
+    throw new AppError('RDP_LAUNCH_FAILED', '创建远程桌面临时配置失败：' + ((e && e.message) || e));
+  }
+  rdpTempFiles.add(tempPath);
+  var exe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'mstsc.exe');
+  if (!fs.existsSync(exe)) exe = 'mstsc.exe';
+  try {
+    var proc = childProcess.spawn(exe, [tempPath], { detached: true, stdio: 'ignore', windowsHide: false });
+    proc.on('error', function (err) {
+      MyLog.warn('mstsc launch failed', err && err.message);
+      try { fs.unlinkSync(tempPath); } catch (e) {}
+      rdpTempFiles.delete(tempPath);
+    });
+    proc.unref();
+  } catch (e) {
+    try { fs.unlinkSync(tempPath); } catch (err) {}
+    rdpTempFiles.delete(tempPath);
+    throw new AppError('RDP_LAUNCH_FAILED', '启动系统远程桌面（mstsc）失败：' + ((e && e.message) || e));
+  }
+  setTimeout(function () {
+    try { fs.unlinkSync(tempPath); } catch (e) {}
+    rdpTempFiles.delete(tempPath);
+  }, 15000).unref();
+  MyLog.info('mstsc launched', { host: host, port: port });
+  return { launched: true, program: 'mstsc.exe' };
+}
+
+function resolveWindowIcon() {
+  var iconPath = process.platform === 'win32' ? path.join(__dirname, 'res/img/hterm.ico') : path.join(__dirname, 'res/img/hterm.png');
+  try {
+    if (fs.existsSync(iconPath)) return nativeImage.createFromPath(iconPath);
+  } catch (e) {}
+  return undefined;
+}
+
+wrap('remote:rdp-open', async function (p) {
+  ensureUnlocked();
+  var connId = stringArg(p.connectionId, '连接 ID');
+  var conn = vault.getConnectionForConnect(connId);
+  var profile = conn.profile || {};
+  if ((profile.protocol || 'ssh') !== 'rdp') throw new AppError('INVALID_PROFILE', '该连接不是远程桌面连接');
+  var existing = null;
+  rdpSessions.forEach(function (s) {
+    if (!existing && s.connectionId === connId && s.window && !s.window.isDestroyed()) existing = s;
+  });
+  if (existing) {
+    try {
+      if (existing.window.isMinimized()) existing.window.restore();
+      existing.window.show();
+      existing.window.focus();
+    } catch (e) {}
+    return { reused: true };
+  }
+  if (p.checkExisting) return { reused: false };
+  if (process.platform === 'win32') {
+    return launchWindowsMstsc(profile);
+  }
+  if (process.platform !== 'linux') {
+    throw new AppError('UNSUPPORTED_PLATFORM', '当前系统暂不支持内置远程桌面（仅 Linux 内置，Windows 调用系统 mstsc）');
+  }
+
+  var host = String(profile.host || '').trim();
+  var port = parseInt(profile.port, 10) || 3389;
+  var username = String(profile.username || '').trim();
+  var domain = String(profile.domain || '').trim();
+  if (!host || !username) throw new AppError('INVALID_PROFILE', '远程桌面连接缺少主机或用户名');
+  var password = '';
+  if (p.secret && typeof p.secret.password === 'string' && p.secret.password.length > 0) password = p.secret.password;
+  else if (conn.secret && typeof conn.secret.password === 'string') password = conn.secret.password;
+  if (!password) throw new AppError('AUTH_REQUIRED', '需要输入远程桌面密码', { connectionId: connId, kind: 'password' });
+
+  var certInfo = await rdpProxy.probeRdpCertificate(host, port);
+  var trust = rdpTrust.check(host, port, certInfo.fingerprint256);
+  if (trust.status === 'unknown' && !p.trustHost) {
+    throw new AppError('RDP_CERT_UNKNOWN', '首次连接该远程桌面，需要确认服务器证书指纹', rdpCertDetails(certInfo, ''));
+  }
+  if (trust.status === 'changed' && !p.replaceCert) {
+    throw new AppError('RDP_CERT_CHANGED', '远程桌面服务器证书已变化，可能存在中间人攻击', rdpCertDetails(certInfo, trust.entry.fingerprint256));
+  }
+  if (trust.status === 'unknown' || (trust.status === 'changed' && p.replaceCert)) {
+    rdpTrust.trust(host, port, certInfo);
+  }
+  var expectedFp = trust.status === 'match' ? trust.entry.fingerprint256 : certInfo.fingerprint256;
+
+  var proxyToken = crypto.randomBytes(24).toString('hex');
+  var proxy = new rdpProxy.RdpProxyServer({
+    host: host, port: port, token: proxyToken, expectedFingerprint: expectedFp
+  });
+  var started = await proxy.start();
+  var sessionId = crypto.randomUUID();
+  var config = {
+    destination: rdpProxy.formatHostPort(host, port),
+    proxyAddress: started.url,
+    authToken: proxyToken,
+    username: username,
+    password: password,
+    domain: domain,
+    host: host,
+    port: port
+  };
+  var win = new BrowserWindow({
+    width: 1280,
+    height: 820,
+    minWidth: 800,
+    minHeight: 600,
+    title: '远程桌面 - ' + (profile.name || (username + '@' + host)),
+    backgroundColor: theme === 'light' ? '#f2f6fb' : '#0a1120',
+    icon: resolveWindowIcon(),
+    show: false,
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload_rdp.js'),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      spellcheck: false
+    }
+  });
+  var session = { id: sessionId, connectionId: connId, window: win, proxy: proxy, config: config };
+  rdpSessions.set(sessionId, session);
+  function cleanup() {
+    var current = rdpSessions.get(sessionId);
+    if (!current) return;
+    rdpSessions.delete(sessionId);
+    try { current.proxy.close(); } catch (e) {}
+  }
+  win.on('closed', cleanup);
+  win.once('ready-to-show', function () { try { if (!win.isDestroyed()) win.show(); } catch (e) {} });
+  win.webContents.on('will-navigate', function (e) { e.preventDefault(); });
+  win.webContents.setWindowOpenHandler(function () { return { action: 'deny' }; });
+  win.webContents.on('before-input-event', function (event, input) {
+    if (input.type !== 'keyDown') return;
+    if (input.key === 'F11') {
+      if (!win.isDestroyed()) win.setFullScreen(!win.isFullScreen());
+      event.preventDefault();
+    } else if (!app.isPackaged && input.key === 'F12') {
+      win.webContents.toggleDevTools();
+      event.preventDefault();
+    }
+  });
+  try {
+    await win.loadFile(path.join(__dirname, 'res/remote/rdp.html'));
+  } catch (e) {
+    cleanup();
+    try { if (!win.isDestroyed()) win.destroy(); } catch (err) {}
+    throw new AppError('RDP_WINDOW_FAILED', '打开远程桌面窗口失败：' + ((e && e.message) || e));
+  }
+  MyLog.info('rdp window opened', { connectionId: connId, host: host, port: port });
+  return { opened: true };
+});
+
+wrap('rdp:get-config', async function (p, event) {
+  ensureUnlocked();
+  var s = rdpSessionForSender(event);
+  if (!s) throw new AppError('RDP_SESSION_CLOSED', '远程桌面会话已关闭');
+  var cfg = s.config;
+  return {
+    destination: cfg.destination,
+    proxyAddress: cfg.proxyAddress,
+    authToken: cfg.authToken,
+    username: cfg.username,
+    password: cfg.password,
+    domain: cfg.domain || '',
+    host: cfg.host,
+    port: cfg.port
+  };
+});
+
+wrap('rdp:fullscreen', async function (p, event) {
+  var s = rdpSessionForSender(event);
+  if (!s || !s.window || s.window.isDestroyed()) return { fullscreen: false };
+  var next = !s.window.isFullScreen();
+  s.window.setFullScreen(next);
+  return { fullscreen: next };
+});
+
+wrap('rdp:close', async function (p, event) {
+  var s = rdpSessionForSender(event);
+  if (s && s.window && !s.window.isDestroyed()) s.window.close();
+  return true;
+});
+
 wrap('ssh:trust-host', async function (p) {
   var host = stringArg(p.host, '主机').trim();
   var port = parseInt(p.port, 10) || 22;
@@ -634,6 +1054,8 @@ async function initBackend() {
   MyLog.init(logDir);
   MyLog.info('app starting', { version: app.getVersion(), electron: process.versions.electron, platform: process.platform, arch: process.arch });
   knownHosts = new KnownHosts();
+  remoteBridges = new RemoteBridgeManager();
+  rdpTrust = new RdpTrustStore(path.join(localDataDir, 'rdp_known_hosts.json'));
   vault = new Vault({ file: path.join(localDataDir, 'vault.json'), safeStorage: safeStorage, platform: process.platform });
   sessions = new SshSessionManager({ vault: vault, knownHosts: knownHosts, emit: sendEvent });
   transfers = new TransferQueue({ sessions: sessions, emit: sendEvent });
@@ -647,11 +1069,7 @@ async function initBackend() {
 
 async function createWindow() {
   rendererReady = false;
-  var iconPath = process.platform === 'win32' ? path.join(__dirname, 'res/img/hterm.ico') : path.join(__dirname, 'res/img/hterm.png');
-  var icon = undefined;
-  try {
-    if (fs.existsSync(iconPath)) icon = nativeImage.createFromPath(iconPath);
-  } catch (e) {}
+  var icon = resolveWindowIcon();
   mainWindow = new BrowserWindow({
     width: 1360,
     height: 860,
@@ -679,7 +1097,13 @@ async function createWindow() {
       try { transfers.cancelAll(); } catch (err) {}
     }
   });
-  mainWindow.on('closed', function () { mainWindow = null; rendererReady = false; });
+  mainWindow.on('closed', function () {
+    mainWindow = null;
+    rendererReady = false;
+    closeAllRdpSessions();
+    closeAllVncWindows();
+    if (remoteBridges) remoteBridges.closeAll();
+  });
   mainWindow.webContents.on('did-finish-load', function () {
     rendererReady = true;
     notifySshLinks();
@@ -785,5 +1209,9 @@ app.on('before-quit', function (e) {
     try { transfers.cancelAll(); } catch (err) {}
   }
   isQuitting = true;
+  closeAllRdpSessions();
+  closeAllVncWindows();
+  cleanupRdpTempFiles();
+  try { if (remoteBridges) remoteBridges.closeAll(); } catch (err) {}
   try { if (sessions) sessions.disconnectAll(); } catch (err) {}
 });

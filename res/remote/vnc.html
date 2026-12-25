@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src ws://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>VNC · HTerm</title>
+  <link rel="stylesheet" href="vnc.css">
+</head>
+<body>
+  <div class="vnc-shell">
+    <div class="vnc-toolbar">
+      <div class="vnc-title-wrap">
+        <span class="vnc-dot" id="vnc-dot"></span>
+        <span class="vnc-title" id="vnc-title">VNC</span>
+        <span class="vnc-status" id="vnc-status">正在准备…</span>
+      </div>
+      <div class="vnc-actions">
+        <button class="vnc-btn" id="btn-cad" type="button" title="发送 Ctrl+Alt+Del">Ctrl+Alt+Del</button>
+        <button class="vnc-btn" id="btn-paste" type="button" title="将本机剪贴板粘贴到远程桌面">粘贴</button>
+        <button class="vnc-btn" id="btn-fullscreen" type="button" title="全屏 (F11)">全屏</button>
+        <button class="vnc-btn" id="btn-reconnect" type="button" title="重新连接 VNC">重连</button>
+        <button class="vnc-btn vnc-btn-danger" id="btn-close" type="button" title="关闭 VNC 窗口">关闭</button>
+      </div>
+    </div>
+    <div class="vnc-stage" id="vnc-stage">
+      <div class="vnc-screen" id="vnc-screen"></div>
+      <div class="vnc-overlay" id="vnc-overlay">
+        <div class="vnc-overlay-card">
+          <div class="vnc-overlay-title" id="vnc-overlay-title">正在连接 VNC…</div>
+          <pre class="vnc-overlay-detail" id="vnc-overlay-detail"></pre>
+          <form class="vnc-password-form hidden" id="vnc-password-form" autocomplete="off">
+            <label class="vnc-password-label" for="vnc-password-input">VNC 密码</label>
+            <div class="vnc-password-row">
+              <input class="vnc-password-input" id="vnc-password-input" type="password" autocomplete="off" spellcheck="false" placeholder="输入 VNC 密码">
+              <button class="vnc-btn vnc-btn-primary" id="btn-password-connect" type="submit">连接</button>
+            </div>
+          </form>
+          <div class="vnc-overlay-actions">
+            <button class="vnc-btn vnc-btn-primary hidden" id="btn-retry" type="button">重新连接</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script type="module" src="vnc.js"></script>
+</body>
+</html>

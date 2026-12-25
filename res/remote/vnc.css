@@ -1,0 +1,175 @@
+:root {
+  --bg: #0a1120;
+  --panel: #0e1a2f;
+  --border: #1d2d47;
+  --text: #dbe7f5;
+  --muted: #8ba0bb;
+  --accent: #2dd4bf;
+  --danger: #f87171;
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  font-size: 13px;
+}
+
+.hidden { display: none !important; }
+
+.vnc-shell {
+  display: grid;
+  grid-template-rows: 38px minmax(0, 1fr);
+  width: 100%;
+  height: 100%;
+}
+
+.vnc-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 10px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  user-select: none;
+}
+
+.vnc-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.vnc-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #64748b;
+  flex: 0 0 auto;
+}
+.vnc-dot.connecting { background: #fbbf24; }
+.vnc-dot.connected { background: var(--accent); box-shadow: 0 0 8px rgba(45, 212, 191, 0.7); }
+.vnc-dot.error { background: var(--danger); }
+
+.vnc-title {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vnc-status {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vnc-actions {
+  display: flex;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.vnc-btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: #13223a;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.vnc-btn:hover { background: #1a2d4b; border-color: #2b4468; }
+.vnc-btn:active { transform: translateY(1px); }
+.vnc-btn-primary { background: #0f766e; border-color: #14b8a6; color: #f0fdfa; }
+.vnc-btn-primary:hover { background: #115e59; }
+.vnc-btn-danger { color: #fca5a5; }
+.vnc-btn-danger:hover { background: #3a1d24; border-color: #7f1d1d; }
+
+.vnc-stage {
+  position: relative;
+  min-height: 0;
+  min-width: 0;
+  background: #000;
+  overflow: hidden;
+}
+
+.vnc-screen {
+  position: absolute;
+  inset: 0;
+  background: #0a1120;
+}
+
+.vnc-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(8, 15, 28, 0.92);
+  z-index: 5;
+}
+.vnc-overlay.hidden { display: none; }
+
+.vnc-overlay-card {
+  width: min(560px, 100%);
+  padding: 20px 22px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #0f1c31;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
+}
+
+.vnc-overlay-title { font-size: 15px; font-weight: 600; margin-bottom: 10px; }
+.vnc-overlay-title.error { color: #fca5a5; }
+
+.vnc-overlay-detail {
+  margin: 0;
+  color: var(--muted);
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.vnc-overlay-detail:empty { display: none; }
+
+.vnc-password-form {
+  margin-top: 14px;
+  display: grid;
+  gap: 6px;
+}
+.vnc-password-label { color: var(--muted); font-size: 12px; }
+.vnc-password-row { display: flex; gap: 8px; }
+.vnc-password-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: #0a1425;
+  color: var(--text);
+  font-size: 12.5px;
+  outline: none;
+}
+.vnc-password-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(45, 212, 191, 0.16); }
+
+.vnc-overlay-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+.vnc-overlay-actions:empty { display: none; }

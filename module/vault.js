@@ -28,6 +28,13 @@ function rangeSuffixes(hosts) {
 
 const VAULT_FORMAT = 1;
 const MIN_MASTER_LEN = 8;
+const PROTOCOLS = ['ssh', 'vnc', 'rdp'];
+const DEFAULT_PORTS = { ssh: 22, vnc: 5900, rdp: 3389 };
+
+function normalizeProtocol(value, fallback) {
+  var p = String(value === undefined || value === null || value === '' ? (fallback || 'ssh') : value).trim().toLowerCase();
+  return PROTOCOLS.indexOf(p) >= 0 ? p : '';
+}
 
 /**
  * 凭据保险库：
@@ -373,12 +380,15 @@ class Vault {
       if (c.passwordFrom) hasPassword = !!this._passwordFor(c);
       else hasPassword = typeof secret.password === 'string' && secret.password.length > 0;
     }
+    var protocol = c.protocol || 'ssh';
     return {
       id: c.id,
       name: c.name || '',
       group: c.group || '',
+      protocol: protocol,
+      domain: c.domain || '',
       host: c.host || '',
-      port: c.port || 22,
+      port: c.port || DEFAULT_PORTS[protocol] || 22,
       username: c.username || '',
       authType: c.authType || 'password',
       privateKeyPath: c.privateKeyPath || '',
@@ -401,18 +411,24 @@ class Vault {
     }
     var name = str(input.name, prev.name || '');
     var host = str(input.host, prev.host || '');
+    var protocol = normalizeProtocol(input.protocol, prev.protocol || 'ssh');
+    if (!protocol) throw new AppError('INVALID_PROFILE', '不支持的连接类型');
     var username = str(input.username, prev.username || '');
-    var port = input.port === undefined || input.port === '' ? (prev.port || 22) : parseInt(input.port, 10);
+    var defaultPort = DEFAULT_PORTS[protocol] || 22;
+    var port = input.port === undefined || input.port === '' ? (input.protocol !== undefined && input.protocol !== prev.protocol ? defaultPort : (prev.port || defaultPort)) : parseInt(input.port, 10);
     var authType = str(input.authType, prev.authType || 'password');
+    var domain = protocol === 'rdp' ? str(input.domain, prev.domain || '') : '';
     if (!host) throw new AppError('INVALID_PROFILE', '主机地址不能为空');
     if (/[\s\u0000-\u001f]/.test(host)) throw new AppError('INVALID_PROFILE', '主机地址包含非法字符');
-    if (!username) throw new AppError('INVALID_PROFILE', '用户名不能为空');
+    if (!username && protocol !== 'vnc') throw new AppError('INVALID_PROFILE', '用户名不能为空');
     if (/\s/.test(username)) throw new AppError('INVALID_PROFILE', '用户名不能包含空格');
     if (host.charAt(0) === '-' || username.charAt(0) === '-') throw new AppError('INVALID_PROFILE', '主机名和用户名不能以 - 开头');
     if (/\s/.test(host)) throw new AppError('INVALID_PROFILE', '主机地址不能包含空格');
+    if (domain && /[\s\u0000-\u001f]/.test(domain)) throw new AppError('INVALID_PROFILE', '域包含非法字符');
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new AppError('INVALID_PROFILE', '端口必须在 1-65535 之间');
     if (['password', 'key', 'agent'].indexOf(authType) < 0) throw new AppError('INVALID_PROFILE', '不支持的认证方式');
-    if (!name) name = username + '@' + host;
+    if (protocol !== 'ssh' && authType !== 'password') throw new AppError('INVALID_PROFILE', 'VNC 和远程桌面连接仅支持密码认证');
+    if (!name) name = (username ? username + '@' : '') + host;
     var id = prev.id || (typeof input.id === 'string' && input.id ? input.id : crypto.randomUUID());
     var passwordFrom = authType === 'password' ? str(input.passwordFrom, prev.passwordFrom || '') : '';
     if (passwordFrom === id) throw new AppError('INVALID_PROFILE', '密码来源不能是连接自身');
@@ -420,6 +436,8 @@ class Vault {
       id: id,
       name: name,
       group: str(input.group, prev.group || ''),
+      protocol: protocol,
+      domain: domain,
       host: host,
       port: port,
       username: username,
@@ -434,7 +452,7 @@ class Vault {
     };
   }
 
-  _validatePasswordSource(id, passwordFrom) {
+  _validatePasswordSource(id, passwordFrom, protocol) {
     if (!passwordFrom) return;
     if (passwordFrom === id) throw new AppError('INVALID_PROFILE', '密码来源不能是连接自身');
     var byId = {};
@@ -448,6 +466,7 @@ class Vault {
       var source = byId[cur];
       if (!source) throw new AppError('INVALID_PROFILE', '密码来源连接不存在');
       if ((source.authType || 'password') !== 'password') throw new AppError('INVALID_PROFILE', '只能共用密码认证方式的连接密码');
+      if (protocol && (source.protocol || 'ssh') !== protocol) throw new AppError('INVALID_PROFILE', '只能共用相同连接类型的密码');
       cur = source.passwordFrom || '';
     }
   }
@@ -470,12 +489,14 @@ class Vault {
     var rawHost = input.host === undefined || input.host === null ? (prev ? prev.host : '') : input.host;
     var hosts = hostRange.expandHosts(rawHost);
     if (hosts.length > 1) {
+      var rangeProtocol = normalizeProtocol(input.protocol, prev ? prev.protocol : 'ssh');
+      if (rangeProtocol && rangeProtocol !== 'ssh') throw new AppError('INVALID_HOST_RANGE', '仅 SSH 连接支持主机地址范围');
       if (input.id) throw new AppError('INVALID_HOST_RANGE', '编辑已有连接时主机地址不支持范围格式，请使用“新建连接”批量创建');
       return this._createRangeConnections(input, hosts, secretInput);
     }
     input = Object.assign({}, input, { host: hosts[0] });
     var profile = this._cleanProfile(input, prev);
-    this._validatePasswordSource(profile.id, profile.passwordFrom);
+    this._validatePasswordSource(profile.id, profile.passwordFrom, profile.protocol);
     var secret = Object.assign({}, this.payload.secrets[profile.id] || {});
 
     // 在单连接编辑中直接输入新密码时自动解除“共用密码”
@@ -529,7 +550,7 @@ class Vault {
       delete itemInput.id;
       return self._cleanProfile(itemInput, null);
     });
-    profiles.forEach(function (profile) { self._validatePasswordSource(profile.id, profile.passwordFrom); });
+    profiles.forEach(function (profile) { self._validatePasswordSource(profile.id, profile.passwordFrom, profile.protocol); });
     var secrets = profiles.map(function (profile) {
       var secret = {};
       if (profile.authType === 'password') {
@@ -741,6 +762,7 @@ class Vault {
     var normUser = String(username || '').trim();
     if (!normHost) return null;
     var matches = this.payload.connections.filter(function (c) {
+      if ((c.protocol || 'ssh') !== 'ssh') return false;
       var h = String(c.host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
       return h === normHost && (parseInt(c.port, 10) || 22) === normPort;
     });

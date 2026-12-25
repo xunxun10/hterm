@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src ws://127.0.0.1:* data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>远程桌面 · HTerm</title>
+  <link rel="stylesheet" href="rdp.css">
+</head>
+<body>
+  <div class="rdp-shell">
+    <div class="rdp-toolbar">
+      <div class="rdp-title-wrap">
+        <span class="rdp-dot" id="rdp-dot"></span>
+        <span class="rdp-title" id="rdp-title">远程桌面</span>
+        <span class="rdp-status" id="rdp-status">正在准备…</span>
+      </div>
+      <div class="rdp-actions">
+        <button class="rdp-btn" id="btn-cad" type="button" title="发送 Ctrl+Alt+Del">Ctrl+Alt+Del</button>
+        <button class="rdp-btn" id="btn-fullscreen" type="button" title="全屏 (F11)">全屏</button>
+        <button class="rdp-btn" id="btn-reconnect" type="button" title="重新连接">重连</button>
+        <button class="rdp-btn rdp-btn-danger" id="btn-close" type="button" title="关闭远程桌面">关闭</button>
+      </div>
+    </div>
+    <div class="rdp-stage" id="rdp-stage">
+      <div class="rdp-screen" id="rdp-screen"></div>
+      <div class="rdp-overlay" id="rdp-overlay">
+        <div class="rdp-overlay-card">
+          <div class="rdp-overlay-title" id="rdp-overlay-title">正在连接远程桌面…</div>
+          <pre class="rdp-overlay-detail" id="rdp-overlay-detail"></pre>
+          <div class="rdp-overlay-actions">
+            <button class="rdp-btn rdp-btn-primary hidden" id="btn-retry" type="button">重新连接</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script type="module" src="rdp.js"></script>
+</body>
+</html>

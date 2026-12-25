@@ -230,9 +230,10 @@ function parse(text, existingConnections, opts) {
     var passwordFromRef = hasCol('passwordFrom') ? (row.passwordFrom || '') : '';
     var lineErrors = [];
 
+    var protocol = (base && base.protocol) || 'ssh';
     if (!host) lineErrors.push('主机不能为空');
     else if (/[\s\u0000-\u001f]/.test(host)) lineErrors.push('主机地址包含非法字符');
-    if (!username) lineErrors.push('用户名不能为空');
+    if (!username && protocol !== 'vnc') lineErrors.push('用户名不能为空');
     else if (/\s/.test(username)) lineErrors.push('用户名不能包含空格');
     if (!Number.isInteger(port) || port < 1 || port > 65535) lineErrors.push('端口必须在 1-65535 之间');
     if (host.charAt(0) === '-' || username.charAt(0) === '-') lineErrors.push('主机名和用户名不能以 - 开头');
@@ -241,7 +242,7 @@ function parse(text, existingConnections, opts) {
     if (authType && authType !== 'password' && passwordFromRef) lineErrors.push('只有密码认证支持“密码同”');
     if (passwordFromRef && passwordRaw && passwordRaw !== '-') lineErrors.push('“密码”和“密码同”只能填写一项');
     if (passwordFromRef && id && passwordFromRef === id) lineErrors.push('“密码同”不能指向自身');
-    if (!name) name = username + '@' + host;
+    if (!name) name = (username ? username + '@' : '') + host;
     if (lineErrors.length) {
       lineErrors.forEach(function (m) { errors.push(errPrefix + m); });
       continue;
