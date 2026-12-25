@@ -87,10 +87,10 @@ class Vault {
     }
   }
 
-  async _makeSafeWrap() {
+  async _makeSafeWrap(dek) {
     if (!this._safeAvailable()) return null;
     try {
-      var encrypted = this.safeStorage.encryptString(this.dek.toString('base64'));
+      var encrypted = this.safeStorage.encryptString((dek || this.dek).toString('base64'));
       return { data: Buffer.from(encrypted).toString('base64'), backend: this.safeBackend };
     } catch (e) {
       MyLog.warn('safeStorage wrap failed', e.message);
@@ -98,22 +98,23 @@ class Vault {
     }
   }
 
-  async _makeDeviceWrap() {
+  async _makeDeviceWrap(dek) {
     var salt = crypto.randomBytes(16);
     var kek = await deviceKey.deriveDeviceKek(this._material(), salt, core);
     try {
-      var box = core.wrapDekWithKey(this.dek, kek);
+      var box = core.wrapDekWithKey(dek || this.dek, kek);
       return { salt: salt.toString('base64'), iv: box.iv, tag: box.tag, data: box.data };
     } finally {
       core.zero(kek);
     }
   }
 
-  async _buildAutoWraps() {
+  async _buildAutoWraps(dek) {
+    var key = dek || this.dek;
     var auto = {};
-    var safe = await this._makeSafeWrap();
+    var safe = await this._makeSafeWrap(key);
     if (safe) auto.safeStorage = safe;
-    auto.device = await this._makeDeviceWrap();
+    auto.device = await this._makeDeviceWrap(key);
     return auto;
   }
 
@@ -121,7 +122,8 @@ class Vault {
     return { connections: [], secrets: {}, settings: {} };
   }
 
-  _writeFile() {
+  _writeFile(opts) {
+    opts = opts || {};
     if (!this.dek || !this.payload) throw new AppError('VAULT_LOCKED', '保险库尚未解锁');
     var doc = {
       format: VAULT_FORMAT,
@@ -131,8 +133,12 @@ class Vault {
     };
     var dir = path.dirname(this.file);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    if (fs.existsSync(this.file)) {
-      try { fs.copyFileSync(this.file, this.file + '.bak'); } catch (e) {}
+    var bak = this.file + '.bak';
+    if (fs.existsSync(this.file) && !opts.dropBackup) {
+      try {
+        fs.copyFileSync(this.file, bak);
+        try { fs.chmodSync(bak, 0o600); } catch (e) {}
+      } catch (e) {}
     }
     var tmp = this.file + '.tmp-' + process.pid + '-' + Date.now();
     var fd = fs.openSync(tmp, 'w', 0o600);
@@ -144,6 +150,36 @@ class Vault {
     }
     fs.renameSync(tmp, this.file);
     try { fs.chmodSync(this.file, 0o600); } catch (e) {}
+    this._currentDoc = doc;
+    if (opts.dropBackup) {
+      // 主密码/自动解锁状态变更后，不能保留旧包装（例如仍可用系统安全存储或设备绑定的 .bak）
+      try {
+        if (fs.existsSync(bak)) fs.unlinkSync(bak);
+      } catch (e) {
+        try {
+          fs.writeFileSync(bak, JSON.stringify(doc, null, 2), { encoding: 'utf8', mode: 0o600 });
+        } catch (e2) {}
+      }
+    }
+  }
+
+  _dropAutoBackup() {
+    var bak = this.file + '.bak';
+    try {
+      if (!fs.existsSync(bak)) return;
+      var doc = null;
+      try { doc = JSON.parse(fs.readFileSync(bak, 'utf8')); } catch (e) {}
+      if (doc && doc.wraps && doc.wraps.master) return;
+      // 已设置主密码时，清理仍带自动解锁包装（或无法识别）的旧备份
+      try {
+        fs.unlinkSync(bak);
+      } catch (e) {
+        try {
+          fs.copyFileSync(this.file, bak);
+          try { fs.chmodSync(bak, 0o600); } catch (e2) {}
+        } catch (e3) {}
+      }
+    } catch (e) {}
   }
 
   _readFile() {
@@ -179,6 +215,7 @@ class Vault {
     this.wraps = doc.wraps;
     if (this.wraps.master) {
       this._lockState();
+      this._dropAutoBackup();
       return this.status();
     }
     var unlocked = await this.unlockAuto();
@@ -318,9 +355,28 @@ class Vault {
     if (this.wraps.master) {
       await this._verifyMaster(currentPassword);
     }
-    var wrap = await core.wrapDekWithSecret(this.dek, newPassword, this.scrypt);
+    // 更换解锁方式时轮换 DEK，使旧文件副本中的旧 DEK 无法解密后续写入的载荷
+    var oldDek = this.dek;
+    var oldWraps = this.wraps;
+    var newDek = core.newDataKey();
+    var wrap;
+    try {
+      wrap = await core.wrapDekWithSecret(newDek, newPassword, this.scrypt);
+    } catch (e) {
+      core.zero(newDek);
+      throw e;
+    }
+    this.dek = newDek;
     this.wraps = { master: wrap };
-    this._writeFile();
+    try {
+      this._writeFile({ dropBackup: true });
+    } catch (e) {
+      core.zero(newDek);
+      this.dek = oldDek;
+      this.wraps = oldWraps;
+      throw e;
+    }
+    core.zero(oldDek);
     this.unlockMode = 'master';
     return this.status();
   }
@@ -329,9 +385,28 @@ class Vault {
     this._requireUnlocked();
     if (!this.wraps.master) throw new AppError('NO_MASTER', '当前未设置主密码');
     await this._verifyMaster(currentPassword);
-    this.wraps = { auto: await this._buildAutoWraps() };
+    var oldDek = this.dek;
+    var oldWraps = this.wraps;
+    var newDek = core.newDataKey();
+    var auto;
+    try {
+      auto = await this._buildAutoWraps(newDek);
+    } catch (e) {
+      core.zero(newDek);
+      throw e;
+    }
+    this.dek = newDek;
+    this.wraps = { auto: auto };
+    try {
+      this._writeFile({ dropBackup: true });
+    } catch (e) {
+      core.zero(newDek);
+      this.dek = oldDek;
+      this.wraps = oldWraps;
+      throw e;
+    }
+    core.zero(oldDek);
     this.unlockMode = this.wraps.auto.safeStorage ? 'safe_storage' : 'device';
-    this._writeFile();
     return this.status();
   }
 

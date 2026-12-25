@@ -1568,7 +1568,7 @@
     });
     names.forEach(function (g) {
       list.appendChild(el('div', { className: 'group-label' }, [
-        el('span', { text: g }),
+        el('span', { text: g, title: g }),
         el('span', { className: 'group-count', text: String(groups[g].length) })
       ]));
       groups[g].sort(function (a, b) { return (a.name || '').localeCompare(b.name || '', 'zh-CN'); });

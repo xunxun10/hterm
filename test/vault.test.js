@@ -6,6 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { Vault } = require('../module/vault');
+const core = require('../module/vault_core');
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'hterm-vault-test-'));
@@ -104,6 +105,74 @@ test('vault: 设主密码后必须输入主密码，锁定后不能自动解锁'
   await assert.rejects(v3.unlockWithMaster('correct horse battery'), /主密码不正确/);
   await v3.unlockWithMaster('another password');
   assert.equal(v3.listConnections().length, 1);
+});
+
+test('vault: 设置主密码后移除旧自动解锁备份并轮换 DEK', async function () {
+  var dir = tmpDir();
+  var v = newVault(dir);
+  await v.init();
+  var c = v.upsertConnection({ host: 'h', username: 'u', authType: 'password' }, { password: 'pw-before-master' });
+  var file = path.join(dir, 'vault.json');
+  var oldDek = Buffer.from(v.dek);
+  assert.equal(fs.existsSync(file + '.bak'), true);
+  var legacyAutoBackup = fs.readFileSync(file + '.bak', 'utf8');
+
+  await v.setMasterPassword('', 'master-pass-1');
+  assert.equal(fs.existsSync(file + '.bak'), false, '设置主密码后不能保留可自动解锁的旧备份');
+  var doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(Object.keys(doc.wraps), ['master']);
+  assert.equal(fs.readFileSync(file, 'utf8').includes('pw-before-master'), false);
+  // 旧 DEK 无法解密新载荷
+  assert.throws(function () { core.decryptPayload(oldDek, doc.payload); });
+
+  // 模拟旧版本残留的自动解锁备份：启动时应清理
+  fs.writeFileSync(file + '.bak', legacyAutoBackup);
+  v.lock();
+  var v2 = newVault(dir);
+  var s2 = await v2.init();
+  assert.equal(s2.locked, true);
+  assert.equal(fs.existsSync(file + '.bak'), false, '启动时应清理残留的自动解锁备份');
+  assert.equal(await v2.unlockAuto(), false);
+  await v2.unlockWithMaster('master-pass-1');
+  assert.equal(v2.getConnectionForConnect(c.id).secret.password, 'pw-before-master');
+
+  // 普通保存生成的 .bak 同样是加密载荷
+  v2.upsertConnection({ host: 'h2', username: 'u2', authType: 'password' }, { password: 'second-secret' });
+  assert.equal(fs.existsSync(file + '.bak'), true);
+  var bakRaw = fs.readFileSync(file + '.bak', 'utf8');
+  assert.equal(bakRaw.includes('pw-before-master'), false);
+  assert.equal(bakRaw.includes('second-secret'), false);
+});
+
+test('vault: 修改或移除主密码会轮换 DEK 且不保留旧包装备份', async function () {
+  var dir = tmpDir();
+  var file = path.join(dir, 'vault.json');
+  var v = newVault(dir);
+  await v.init();
+  v.upsertConnection({ host: 'h', username: 'u', authType: 'password' }, { password: 'secret' });
+  await v.setMasterPassword('', 'master-pass-1');
+
+  var dek1 = Buffer.from(v.dek);
+  await v.setMasterPassword('master-pass-1', 'master-pass-2');
+  assert.equal(v.dek.equals(dek1), false);
+  var doc2 = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.throws(function () { core.decryptPayload(dek1, doc2.payload); });
+  assert.equal(fs.existsSync(file + '.bak'), false);
+
+  var dek2 = Buffer.from(v.dek);
+  var st = await v.removeMasterPassword('master-pass-2');
+  assert.equal(st.hasMaster, false);
+  assert.equal(v.dek.equals(dek2), false);
+  var doc3 = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.throws(function () { core.decryptPayload(dek2, doc3.payload); });
+  assert.equal(fs.existsSync(file + '.bak'), false);
+  assert.deepEqual(Object.keys(doc3.wraps), ['auto']);
+
+  v.lock();
+  var v2 = newVault(dir);
+  var s2 = await v2.init();
+  assert.equal(s2.locked, false);
+  assert.equal(v2.getConnectionForConnect(v2.listConnections()[0].id).secret.password, 'secret');
 });
 
 test('vault: 主密码至少 8 位，空凭据与清除语义', async function () {
