@@ -1,14 +1,14 @@
 {
   "name": "hterm",
   "productName": "HTerm",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "简洁的 SSH 终端、文件传输、VNC 与远程桌面工具",
   "main": "main.js",
   "author": "xunxun10",
   "license": "MIT",
   "scripts": {
     "start": "electron .",
-    "test": "node --test test/*.test.js",
+    "test": "node tools/run_tests.js",
     "icon": "electron tools/build_icon.js",
     "dist": "electron-builder --win --x64 --dir",
     "dist-full": "electron-builder --win --x64",
