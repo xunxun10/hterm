@@ -743,6 +743,7 @@
     term.open(tab.termHost);
     tab.term = term;
     tab.fit = fit;
+    tab.highlighter = (typeof window.TerminalHighlighter === 'function') ? new window.TerminalHighlighter(self.app, term) : null;
     if (term.parser && typeof term.parser.registerOscHandler === 'function') {
       try {
         term.parser.registerOscHandler(7, function (data) {
@@ -794,6 +795,15 @@
         termId: tab.termId, cols: size.cols, rows: size.rows,
         width: tab.termHost.clientWidth || 0, height: tab.termHost.clientHeight || 0
       }).catch(function () {});
+    });
+    term.onSelectionChange(function () {
+      if (tab.disposed) return;
+      if (tab.autoCopyTimer) clearTimeout(tab.autoCopyTimer);
+      tab.autoCopyTimer = setTimeout(function () {
+        tab.autoCopyTimer = null;
+        if (tab.disposed || !tab.term || !tab.term.hasSelection()) return;
+        self._copySelection(tab, false);
+      }, 80);
     });
     tab.termHost.addEventListener('contextmenu', function (e) {
       e.preventDefault();
@@ -948,6 +958,7 @@
     }
     tab.sessionId = '';
     tab.term.reset();
+    if (tab.highlighter) tab.highlighter.reset();
     this._resetTargetState(tab);
     this._attemptOpen(tab, null);
   };
@@ -956,6 +967,7 @@
     if (tab.disposed) return;
     this._closeTransfer(tab);
     tab.disposed = true;
+    if (tab.autoCopyTimer) { clearTimeout(tab.autoCopyTimer); tab.autoCopyTimer = null; }
     this._resetTargetState(tab);
     this.tabs.delete(tab.id);
     if (tab.termId) {
@@ -982,7 +994,11 @@
   TerminalTabs.prototype.handleData = function (payload) {
     var tab = this.findByTermId(payload.termId);
     if (!tab || tab.disposed || !tab.term) return;
-    tab.term.write(payload.data);
+    var text = payload.data;
+    if (tab.highlighter) {
+      try { text = tab.highlighter.write(text); } catch (e) { text = payload.data; }
+    }
+    tab.term.write(text);
   };
 
   TerminalTabs.prototype.handleExit = function (payload) {
@@ -1056,6 +1072,7 @@
     var self = this;
     this.tabs.forEach(function (tab) {
       tab.disposed = true;
+      if (tab.autoCopyTimer) { clearTimeout(tab.autoCopyTimer); tab.autoCopyTimer = null; }
       self._resetTargetState(tab);
       if (tab._sftp) {
         try { self.app.sftpTabs.close(tab._sftp); } catch (e) {}

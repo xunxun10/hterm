@@ -644,7 +644,7 @@ class SshSessionManager {
     var stream;
     try {
       stream = await new Promise(function (resolve, reject) {
-        session.client.shell({ rows: rows, cols: cols, height: 0, width: 0 }, { term: 'xterm-256color' }, function (err, s) {
+        session.client.shell({ rows: rows, cols: cols, height: 0, width: 0, term: 'xterm-256color' }, function (err, s) {
           if (err) reject(err); else resolve(s);
         });
       });

@@ -173,7 +173,40 @@ test('vault: 无系统安全存储时回退设备绑定，设备变化后自动�
   assert.equal((await v3.status()).locked, true);
 });
 
-test('vault: 重置清空全部数据，密码学设置错误被识别', async function () {
+test('vault: 单连接保存支持共用其他主机密码并拒绝无效来源', async function () {
+  var dir = tmpDir();
+  var v = newVault(dir);
+  await v.init();
+  var base = v.upsertConnection({ name: 'base', host: '10.0.0.1', username: 'root', authType: 'password' }, { password: 'shared-pw' });
+  var child = v.upsertConnection({ name: 'child', host: '10.0.0.2', username: 'root', authType: 'password', passwordFrom: base.id }, {});
+  assert.equal(child.passwordFrom, base.id);
+  assert.equal(child.hasPassword, true);
+  assert.equal(v.getConnectionForConnect(child.id).secret.password, 'shared-pw');
+
+  // 来源修改密码后自动同步
+  v.upsertConnection({ id: base.id, name: 'base', host: '10.0.0.1', username: 'root', authType: 'password' }, { password: 'new-shared-pw' });
+  assert.equal(v.getConnectionForConnect(child.id).secret.password, 'new-shared-pw');
+
+  // 解除共用后不再拥有来源密码
+  var unlinked = v.upsertConnection({ id: child.id, name: 'child', host: '10.0.0.2', username: 'root', authType: 'password', passwordFrom: '' }, {});
+  assert.equal(unlinked.passwordFrom, '');
+  assert.equal(unlinked.hasPassword, false);
+
+  // 不存在的来源、非密码认证来源与循环引用均被拒绝
+  assert.throws(function () {
+    v.upsertConnection({ host: 'h', username: 'u', authType: 'password', passwordFrom: 'missing-id' }, {});
+  }, /密码来源连接不存在/);
+  var keyConn = v.upsertConnection({ host: 'k', username: 'u', authType: 'key', privateKeyPath: '~/.ssh/id_ed25519' }, {});
+  assert.throws(function () {
+    v.upsertConnection({ host: 'h2', username: 'u', authType: 'password', passwordFrom: keyConn.id }, {});
+  }, /只能共用密码认证/);
+  var linked = v.upsertConnection({ name: 'linked', host: '10.0.0.3', username: 'root', authType: 'password', passwordFrom: base.id }, {});
+  assert.throws(function () {
+    v.upsertConnection({ id: base.id, name: 'base', host: '10.0.0.1', username: 'root', authType: 'password', passwordFrom: linked.id }, {});
+  }, /循环引用/);
+});
+
+test('vault: 锁定后错误主密码被拒绝且保持锁定，不提供重置接口', async function () {
   var dir = tmpDir();
   var v = newVault(dir);
   await v.init();
@@ -183,15 +216,11 @@ test('vault: 重置清空全部数据，密码学设置错误被识别', async f
   var v2 = newVault(dir);
   await v2.init();
   await assert.rejects(v2.unlockWithMaster('totally-wrong'), /主密码不正确/);
-  assert.equal((await v2.status()).locked, true);
-  var st = await v2.reset();
-  assert.equal(st.locked, false);
-  assert.equal(st.hasMaster, false);
-  assert.equal(v2.listConnections().length, 0);
-  v2.lock();
-  var v3 = newVault(dir);
-  var s3 = await v3.init();
-  assert.equal(s3.locked, false);
+  var st = await v2.status();
+  assert.equal(st.locked, true);
+  assert.equal(st.canReset, undefined);
+  assert.equal(typeof v2.reset, 'undefined');
+  assert.throws(function () { v2.listConnections(); }, /保险库已锁定/);
 });
 
 test('vault: 载荷被篡改时 GCM 校验失败', async function () {

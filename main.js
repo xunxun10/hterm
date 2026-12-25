@@ -203,13 +203,6 @@ wrap('vault:remove-master', async function (p) {
   return await vault.removeMasterPassword(p.currentPassword || '');
 });
 
-wrap('vault:reset', async function () {
-  ensureVault();
-  if (transfers) transfers.cancelAll();
-  if (sessions) sessions.disconnectAll();
-  return await vault.reset();
-});
-
 function ensureVault() {
   if (!vault) throw new AppError('NOT_READY', '保险库尚未初始化');
 }

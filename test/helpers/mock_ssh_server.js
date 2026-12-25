@@ -49,6 +49,7 @@ class MockSshServer {
     this.port = opts.port || 0;
     this.clients = new Set();
     this.shells = [];
+    this.ptyInfos = [];
     this.commands = [];
     this.execCommands = [];
     this.execHandler = opts.execHandler || null;
@@ -92,7 +93,7 @@ class MockSshServer {
           client.on('session', function (accept) {
             var session = accept();
             var ptyInfo = null;
-            session.on('pty', function (accept, reject, info) { ptyInfo = info; if (accept) accept(); });
+            session.on('pty', function (accept, reject, info) { ptyInfo = info; self.ptyInfos.push(info); if (accept) accept(); });
             session.on('window-change', function (accept) { if (accept) accept(); });
             session.on('exec', function (accept, reject, info) {
               if (typeof accept !== 'function') return;

@@ -90,6 +90,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
 }
 .pill-wrap:hover .vault-pill { border-color: #3b567c; background: #13213a; }
 .vault-pill.unlocked { border-color: rgba(45, 212, 191, 0.35); background: rgba(45, 212, 191, 0.09); color: #99f6e4; }
+.vault-pill.unlocked.general { border-color: rgba(251, 191, 36, 0.45); background: rgba(251, 191, 36, 0.12); color: #fde68a; }
 .vault-pill.locked { border-color: rgba(251, 191, 36, 0.35); background: rgba(251, 191, 36, 0.08); color: #fde68a; }
 .pill-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
 
@@ -154,6 +155,7 @@ select.input option { background: #101c31; color: var(--text); }
 .form-grid { display: grid; gap: 12px; min-width: 0; }
 .form-grid.two { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .form-grid.host-grid { grid-template-columns: calc((100% - 12px) / 2) minmax(0, 1fr) 96px; }
+.form-grid.auth-row { align-items: start; }
 .form-grid.auth-row.single-col { grid-template-columns: minmax(0, 1fr); }
 .conn-name-row { margin-top: 12px; }
 .form-grid.two .field, .form-grid.host-grid .field { margin-bottom: 2px; }
@@ -181,7 +183,10 @@ input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px;
 .sidebar-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; padding: 16px 12px 10px 16px; }
 .sidebar-head > div:first-child { min-width: 0; }
 .sidebar-head-actions { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
-.sidebar-head-actions .btn-sm { padding: 5px 7px; }
+.sidebar-head-actions .btn-sm { height: 26px; padding: 5px 7px; }
+.sidebar-head-actions .new-conn-btn { gap: 2px; padding: 5px 8px; }
+.new-conn-btn .new-conn-icon { width: 12px; height: 12px; display: block; }
+.new-conn-btn span { line-height: 1; }
 .sidebar-title { font-size: 15px; font-weight: 700; letter-spacing: 0.3px; }
 .sidebar-sub { font-size: 11px; color: var(--muted); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sidebar-controls { padding: 0 14px 10px; display: grid; gap: 8px; }
@@ -214,6 +219,7 @@ input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px;
 .conn-sub { font-size: 11px; line-height: 1.3; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mini-chip { font-size: 10px; padding: 1px 6px; border-radius: 5px; background: #17263f; color: #a9bdd8; border: 1px solid #22385a; white-space: nowrap; max-width: 110px; overflow: hidden; text-overflow: ellipsis; }
 .mini-chip.saved { background: rgba(45, 212, 191, 0.1); border-color: rgba(45, 212, 191, 0.3); color: #99f6e4; }
+.mini-chip.warn { background: rgba(251, 191, 36, 0.12); border-color: rgba(251, 191, 36, 0.4); color: #fde68a; }
 .conn-menu {
   position: fixed; z-index: 2000; min-width: 168px; padding: 5px; display: grid; gap: 2px;
   background: #101d33; border: 1px solid #2b4468; border-radius: 10px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
@@ -531,9 +537,18 @@ input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px;
 .security-box .form-error { min-height: 0; margin: 8px 0 0; }
 .security-box .form-error:empty { display: none; }
 .mode-card { padding: 13px 14px; border-radius: 11px; border: 1px solid #243b5c; background: #0d192c; margin-bottom: 12px; }
-.mode-badge { display: inline-block; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 99px; margin-bottom: 7px; }
-.mode-badge.auto { background: rgba(45, 212, 191, 0.13); color: #99f6e4; border: 1px solid rgba(45, 212, 191, 0.32); }
-.mode-badge.master { background: rgba(251, 191, 36, 0.1); color: #fde68a; border: 1px solid rgba(251, 191, 36, 0.32); }
+.mode-card.secure { border-color: rgba(45, 212, 191, 0.32); border-left: 3px solid #2dd4bf; background: linear-gradient(90deg, rgba(45, 212, 191, 0.07), rgba(13, 25, 44, 0.96) 42%); }
+.mode-card.general { border-color: rgba(251, 191, 36, 0.42); border-left: 3px solid #fbbf24; background: linear-gradient(90deg, rgba(251, 191, 36, 0.09), rgba(13, 25, 44, 0.96) 42%); }
+.mode-badge { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 99px; margin-bottom: 7px; }
+.mode-badge.secure { background: rgba(45, 212, 191, 0.13); color: #99f6e4; border: 1px solid rgba(45, 212, 191, 0.32); }
+.mode-badge.general { background: rgba(251, 191, 36, 0.15); color: #fde68a; border: 1px solid rgba(251, 191, 36, 0.48); }
+
+/* “需加固”安全级别提示条（警示样式） */
+.mode-warning {
+  display: flex; align-items: flex-start; gap: 8px; margin-top: 9px; padding: 7px 9px; border-radius: 8px;
+  font-size: 11.5px; line-height: 1.55; color: #fde68a;
+  background: rgba(251, 191, 36, 0.09); border: 1px solid rgba(251, 191, 36, 0.32);
+}
 .mode-desc { font-size: 12.5px; color: var(--text-2); line-height: 1.65; }
 .mode-foot { font-size: 11.5px; color: var(--muted); margin-top: 5px; }
 .section-label { font-size: 11.5px; font-weight: 700; letter-spacing: 0.6px; color: var(--muted); text-transform: uppercase; margin: 16px 0 8px; padding-top: 12px; border-top: 1px solid var(--border-soft); }
@@ -741,6 +756,7 @@ body.theme-light .brand-logo { background: rgba(15, 159, 143, 0.10); }
 body.theme-light .vault-pill { background: #f7fafd; border-color: var(--border); color: var(--text-2); }
 body.theme-light .pill-wrap:hover .vault-pill { border-color: #b3c5d9; background: #edf4fa; }
 body.theme-light .vault-pill.unlocked { border-color: rgba(15, 159, 143, 0.36); background: rgba(15, 159, 143, 0.10); color: #0f766e; }
+body.theme-light .vault-pill.unlocked.general { border-color: rgba(217, 119, 6, 0.45); background: rgba(217, 119, 6, 0.12); color: #92400e; }
 body.theme-light .vault-pill.locked { border-color: rgba(217, 119, 6, 0.36); background: rgba(217, 119, 6, 0.10); color: #92400e; }
 body.theme-light .btn { border-color: #c7d5e4; background: #ffffff; color: var(--text); box-shadow: 0 1px 2px rgba(31, 53, 86, 0.06); }
 body.theme-light .btn:hover:not(:disabled) { background: #f1f6fb; border-color: #a9bcd1; }
@@ -787,6 +803,7 @@ body.theme-light .conn-item.selected { background: rgba(15, 159, 143, 0.10); bor
 body.theme-light .conn-item.selected:hover { background: rgba(15, 159, 143, 0.16); border-color: rgba(15, 159, 143, 0.55); }
 body.theme-light .mini-chip { background: #eef3f9; border-color: #d7e2ee; color: #4b5f7a; }
 body.theme-light .mini-chip.saved { background: rgba(15, 159, 143, 0.10); border-color: rgba(15, 159, 143, 0.30); color: #0f766e; }
+body.theme-light .mini-chip.warn { background: rgba(217, 119, 6, 0.11); border-color: rgba(217, 119, 6, 0.36); color: #92400e; }
 body.theme-light .conn-menu { background: #ffffff; border-color: #cfdbe9; box-shadow: 0 16px 40px rgba(31, 53, 86, 0.18); }
 body.theme-light .conn-menu-item:hover,
 body.theme-light .conn-menu-item:focus-visible { background: #eef4fa; }
@@ -899,8 +916,11 @@ body.theme-light .modal-close:hover { background: rgba(95, 113, 137, 0.13); }
 body.theme-light .modal-foot { background: #f7fafd; }
 body.theme-light .unlock-icon { background: rgba(15, 159, 143, 0.10); border-color: rgba(15, 159, 143, 0.28); }
 body.theme-light .mode-card { border-color: #dbe5f0; background: #f7fafd; }
-body.theme-light .mode-badge.auto { background: rgba(15, 159, 143, 0.12); color: #0f766e; border-color: rgba(15, 159, 143, 0.32); }
-body.theme-light .mode-badge.master { background: rgba(217, 119, 6, 0.10); color: #92400e; border-color: rgba(217, 119, 6, 0.30); }
+body.theme-light .mode-card.secure { border-color: rgba(15, 159, 143, 0.32); border-left-color: #0f9f8f; background: linear-gradient(90deg, rgba(15, 159, 143, 0.07), #f7fafd 42%); }
+body.theme-light .mode-card.general { border-color: rgba(217, 119, 6, 0.38); border-left-color: #d97706; background: linear-gradient(90deg, rgba(217, 119, 6, 0.08), #f7fafd 42%); }
+body.theme-light .mode-badge.secure { background: rgba(15, 159, 143, 0.12); color: #0f766e; border-color: rgba(15, 159, 143, 0.32); }
+body.theme-light .mode-badge.general { background: rgba(217, 119, 6, 0.13); color: #92400e; border-color: rgba(217, 119, 6, 0.42); }
+body.theme-light .mode-warning { background: rgba(217, 119, 6, 0.09); border-color: rgba(217, 119, 6, 0.30); color: #92400e; }
 body.theme-light .section-label.danger { color: #b91c1c; }
 body.theme-light .kv-v.fp { color: #0f766e; }
 body.theme-light .fp-list { background: #fef7f7; border-color: #f0d9d9; color: #b91c1c; }

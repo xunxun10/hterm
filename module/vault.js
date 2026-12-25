@@ -201,7 +201,6 @@ class Vault {
       locked: !this.payload,
       hasMaster: hasMaster,
       canAutoUnlock: !this.payload && !hasMaster && hasAuto,
-      canReset: !this.payload,
       autoModes: (this.wraps && this.wraps.auto) ? Object.keys(this.wraps.auto) : [],
       unlockMode: this.unlockMode,
       safeBackend: this.safeBackend,
@@ -339,17 +338,6 @@ class Vault {
     }
   }
 
-  async reset() {
-    this._lockState();
-    this.dek = core.newDataKey();
-    this.payload = this._newPayload();
-    this.wraps = { auto: await this._buildAutoWraps() };
-    this.unlockMode = this.wraps.auto.safeStorage ? 'safe_storage' : 'device';
-    this._writeFile();
-    this.lastAutoError = '';
-    return this.status();
-  }
-
   // ---------------- 连接配置与凭据 ----------------
 
   listConnections() {
@@ -446,6 +434,24 @@ class Vault {
     };
   }
 
+  _validatePasswordSource(id, passwordFrom) {
+    if (!passwordFrom) return;
+    if (passwordFrom === id) throw new AppError('INVALID_PROFILE', '密码来源不能是连接自身');
+    var byId = {};
+    this.payload.connections.forEach(function (c) { byId[c.id] = c; });
+    var seen = {};
+    var cur = passwordFrom;
+    while (cur) {
+      if (cur === id) throw new AppError('INVALID_PROFILE', '密码来源不能形成循环引用');
+      if (seen[cur]) throw new AppError('INVALID_PROFILE', '密码来源存在循环引用');
+      seen[cur] = true;
+      var source = byId[cur];
+      if (!source) throw new AppError('INVALID_PROFILE', '密码来源连接不存在');
+      if ((source.authType || 'password') !== 'password') throw new AppError('INVALID_PROFILE', '只能共用密码认证方式的连接密码');
+      cur = source.passwordFrom || '';
+    }
+  }
+
   /**
    * @param {object} input 连接字段
    * @param {object} secretUpdate { password?: undefined保持 | null清除 | string设置, passphrase同理 }
@@ -469,6 +475,7 @@ class Vault {
     }
     input = Object.assign({}, input, { host: hosts[0] });
     var profile = this._cleanProfile(input, prev);
+    this._validatePasswordSource(profile.id, profile.passwordFrom);
     var secret = Object.assign({}, this.payload.secrets[profile.id] || {});
 
     // 在单连接编辑中直接输入新密码时自动解除“共用密码”
@@ -522,6 +529,7 @@ class Vault {
       delete itemInput.id;
       return self._cleanProfile(itemInput, null);
     });
+    profiles.forEach(function (profile) { self._validatePasswordSource(profile.id, profile.passwordFrom); });
     var secrets = profiles.map(function (profile) {
       var secret = {};
       if (profile.authType === 'password') {

@@ -377,6 +377,20 @@
     return found;
   }
 
+  function hostLastSegment(host) {
+    var h = String(host || '').trim().toLowerCase();
+    var idx = h.lastIndexOf('.');
+    return idx >= 0 ? h.slice(idx + 1) : h;
+  }
+
+  function numericTokenRank(c, tok) {
+    var last = hostLastSegment(c.host);
+    if (last === tok) return 0;
+    if (last.indexOf(tok) === 0) return 1;
+    if (last.indexOf(tok) >= 0) return 2;
+    return 3;
+  }
+
   function filterConnectionsByQuery(query) {
     var raw = String(query || '').trim().toLowerCase();
     var tokens = raw ? raw.split(/\s+/).filter(Boolean) : [];
@@ -384,11 +398,22 @@
       return String(a.name || a.host || '').localeCompare(String(b.name || b.host || ''), 'zh-CN');
     });
     if (!tokens.length) return list;
-    return list.filter(function (c) {
+    var matched = [];
+    list.forEach(function (c) {
       var hay = [c.name, c.host, c.username, c.group, c.port,
         (c.username || '') + '@' + (c.host || '') + ':' + (c.port || '')].join(' ').toLowerCase();
-      return tokens.every(function (tok) { return hay.indexOf(tok) >= 0; });
+      if (!tokens.every(function (tok) { return hay.indexOf(tok) >= 0; })) return;
+      var rank = 0;
+      tokens.forEach(function (tok) {
+        if (/^\d+$/.test(tok)) rank += numericTokenRank(c, tok);
+      });
+      matched.push({ c: c, rank: rank });
     });
+    matched.sort(function (a, b) {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      return String(a.c.name || a.c.host || '').localeCompare(String(b.c.name || b.c.host || ''), 'zh-CN');
+    });
+    return matched.map(function (m) { return m.c; });
   }
 
   function closeConnFilter(opts) {
@@ -559,21 +584,21 @@
 
   // ==================== 保险库状态 / UI ====================
 
-  function modeLabel(status) {
+  function isSecureLevel(status) {
+    return !!(status && (status.hasMaster || status.unlockMode === 'master'));
+  }
+
+  function securityLevelLabel(status) {
     if (!status) return '';
-    if (status.locked) return '已锁定';
-    if (status.hasMaster || status.unlockMode === 'master') return '主密码';
-    if (status.unlockMode === 'safe_storage') return '系统安全存储';
-    if (status.unlockMode === 'device') return '设备自动解锁';
-    return '自动解锁';
+    return isSecureLevel(status) ? '安全模式' : '需加固';
   }
 
   function modeDetail(status) {
     if (!status) return '';
     if (status.locked) return '保险库已锁定，内存中的密码已清除。';
-    if (status.hasMaster || status.unlockMode === 'master') return '已设置主密码，每次启动软件都需要输入主密码解密保险库。';
-    if (status.unlockMode === 'safe_storage') return '未设置主密码，启动时使用操作系统安全存储自动解密（' + (status.safeBackend || 'system') + '）。';
-    return '未设置主密码，启动时使用设备绑定的 AES-256-GCM 自动解密。设备绑定只能防止凭据以明文落盘，不能替代主密码。';
+    if (isSecureLevel(status)) return '安全级别为安全模式：已设置主密码，每次启动软件都需要输入主密码解密保险库。';
+    if (status.unlockMode === 'safe_storage') return '安全级别为“需加固”：未设置主密码，启动时使用操作系统安全存储自动解密（' + (status.safeBackend || 'system') + '）。它只能防止凭据明文落盘，不能防御本机恶意程序；设置主密码可提升为安全模式。';
+    return '安全级别为“需加固”：未设置主密码，启动时使用设备绑定的 AES-256-GCM 自动解密。设备绑定只能防止凭据以明文落盘，不能替代主密码；设置主密码可提升为安全模式。';
   }
 
   function updateVaultPill(status) {
@@ -584,7 +609,8 @@
     if (!pill) return;
     pill.classList.toggle('locked', !!status.locked);
     pill.classList.toggle('unlocked', !status.locked);
-    pill.querySelector('.pill-text').textContent = status.locked ? '已锁定' : ('已解锁 · ' + modeLabel(status));
+    pill.classList.toggle('general', !status.locked && !isSecureLevel(status));
+    pill.querySelector('.pill-text').textContent = status.locked ? '已锁定' : ('已解锁 · ' + securityLevelLabel(status));
     btn.title = modeDetail(status);
     lockBtn.disabled = !!status.locked;
     var newBtn = App.els['btn-new-conn'];
@@ -682,26 +708,6 @@
       render((res.ok && res.data && res.data.lastAutoError) || (res.error && res.error.message) || '自动解锁失败');
     }
 
-    async function tryReset() {
-      if (busy) return;
-      var ok = await UI.confirmDialog({
-        title: '重置保险库',
-        message: '确定要重置保险库吗？',
-        detail: '所有已保存的连接、密码和私钥口令都会被永久删除，且无法恢复。',
-        confirmText: '清空并重置', danger: true
-      });
-      if (!ok) return;
-      busy = true;
-      var res = await call('vault:reset');
-      busy = false;
-      if (!res.ok) { render(res.error.message); return; }
-      modal.close();
-      resetWorkspace();
-      updateVaultPill(res.data);
-      await onUnlocked(res.data, { workspaceAlreadyClean: true });
-      UI.toast('保险库已重置', 'success');
-    }
-
     function render(errMsg) {
       modal.setTitle(current.hasMaster ? '输入主密码解锁' : '解锁保险库');
       modal.body.innerHTML = '';
@@ -721,17 +727,13 @@
         box.appendChild(el('div', { className: 'form-error' }));
         var row = el('div', { className: 'modal-actions' });
         row.appendChild(el('button', { className: 'btn btn-primary', type: 'button', text: '解锁', onclick: submitMaster }));
-        if (current.canReset) row.appendChild(el('button', { className: 'btn btn-ghost-danger', type: 'button', text: '重置保险库', onclick: tryReset }));
         box.appendChild(row);
-      } else {
+      } else if (current.canAutoUnlock) {
         var row2 = el('div', { className: 'modal-actions' });
-        if (current.canAutoUnlock) row2.appendChild(el('button', { className: 'btn btn-primary', type: 'button', text: '自动解锁', onclick: tryAuto }));
-        if (current.canReset) row2.appendChild(el('button', { className: 'btn btn-ghost-danger', type: 'button', text: '重置保险库', onclick: tryReset }));
-        if (!row2.childNodes.length) {
-          box.appendChild(el('div', { className: 'alert alert-warning', text: '无法自动解锁且未设置主密码，只能重置保险库。' }));
-          row2.appendChild(el('button', { className: 'btn btn-danger', type: 'button', text: '重置保险库', onclick: tryReset }));
-        }
+        row2.appendChild(el('button', { className: 'btn btn-primary', type: 'button', text: '自动解锁', onclick: tryAuto }));
         box.appendChild(row2);
+      } else {
+        box.appendChild(el('div', { className: 'alert alert-warning', text: '无法自动解锁且未设置主密码，无法进入保险库。请恢复数据目录中可用的 vault.json 备份，或退出后手动移除该文件以重新开始。' }));
       }
       modal.body.appendChild(box);
       setTimeout(function () {
@@ -756,10 +758,12 @@
     function render(msg, isError) {
       modal.body.innerHTML = '';
       var wrap = el('div', { className: 'security-box' });
-      var mode = el('div', { className: 'mode-card' }, [
-        el('div', { className: 'mode-badge ' + (current.hasMaster ? 'master' : 'auto'), text: modeLabel(current) }),
+      var secure = isSecureLevel(current);
+      var mode = el('div', { className: 'mode-card ' + (secure ? 'secure' : 'general') }, [
+        el('div', { className: 'mode-badge ' + (secure ? 'secure' : 'general'), text: (secure ? '' : '⚠ ') + '安全级别：' + securityLevelLabel(current) }),
         el('div', { className: 'mode-desc', text: modeDetail(current) }),
-        el('div', { className: 'mode-foot', text: '解锁方式：' + (current.hasMaster ? '主密码（每次启动必须输入）' : (current.unlockMode === 'safe_storage' ? '系统安全存储自动解锁' : '设备绑定自动解锁（兼容模式）')) })
+        secure ? null : el('div', { className: 'mode-warning', text: '⚠ 建议设置主密码：自动解锁无法防御已控制当前用户会话的恶意程序（例如调用系统解密接口、读取进程内存或记录键盘输入）。' }),
+        el('div', { className: 'mode-foot', text: '解锁方式：' + (secure ? '主密码（每次启动必须输入）' : (current.unlockMode === 'safe_storage' ? '系统安全存储自动解锁' : '设备绑定自动解锁（兼容模式）')) })
       ]);
       wrap.appendChild(mode);
       if (msg) wrap.appendChild(el('div', { className: 'alert ' + (isError ? 'alert-danger' : 'alert-info'), text: msg }));
@@ -789,7 +793,7 @@
           UI.toast('主密码已设置，下次启动时需要输入主密码', 'success');
           render('主密码已设置。下次启动软件时将要求输入主密码解锁。', false);
         });
-        wrap.appendChild(el('div', { className: 'modal-actions left' }, [setBtn]));
+        wrap.appendChild(el('div', { className: 'modal-actions' }, [setBtn]));
       } else {
         wrap.appendChild(el('div', { className: 'section-label', text: '修改主密码' }));
         var c1 = el('input', { className: 'input', type: 'password', placeholder: '当前主密码', autocomplete: 'off' });
@@ -839,24 +843,6 @@
         wrap.appendChild(el('div', { className: 'modal-actions left' }, [changeBtn, removeBtn]));
       }
 
-      wrap.appendChild(el('div', { className: 'section-label danger', text: '危险操作' }));
-      var resetBtn = el('button', { className: 'btn btn-ghost-danger', type: 'button', text: '重置保险库（清空全部连接与凭据）' });
-      resetBtn.addEventListener('click', async function () {
-        var ok = await UI.confirmDialog({
-          title: '重置保险库', message: '确定要清空全部已保存的连接、密码和私钥口令吗？',
-          detail: '此操作不可恢复，所有进行中的连接和传输会被中断。',
-          confirmText: '清空并重置', danger: true
-        });
-        if (!ok) return;
-        var res = await call('vault:reset');
-        if (!res.ok) { render(res.error.message, true); return; }
-        modal.close();
-        resetWorkspace();
-        updateVaultPill(res.data);
-        await onUnlocked(res.data, { workspaceAlreadyClean: true });
-        UI.toast('保险库已重置', 'success');
-      });
-      wrap.appendChild(el('div', { className: 'modal-actions left' }, [resetBtn]));
       modal.body.appendChild(wrap);
     }
 
@@ -1014,7 +1000,7 @@
         el('div', { className: 'settings-status-row' }, [
           el('span', { className: 'status-dot ' + (locked ? 'status-closed' : 'status-connected') }),
           el('strong', { text: locked ? '已锁定' : '已解锁' }),
-          el('span', { className: 'mini-chip' + (locked ? '' : ' saved'), text: locked ? '需要解锁' : modeLabel(st) })
+          el('span', { className: 'mini-chip' + (locked ? '' : (isSecureLevel(st) ? ' saved' : ' warn')), text: locked ? '需要解锁' : securityLevelLabel(st) })
         ]),
         el('p', { className: 'muted small', text: modeDetail(st) }),
         el('div', { className: 'settings-actions' }, [
@@ -1071,7 +1057,7 @@
 
       el('div', { className: 'settings-block-title', text: '快速上手' }),
       el('div', { className: 'settings-card help-steps' }, [
-        helpStep('1', '新建连接', '点击左上角“+ 新建”，填写主机、端口、用户名，并选择密码、私钥文件或 ssh-agent 认证方式。'),
+        helpStep('1', '新建连接', '点击左上角“+ 新建”，填写主机、端口、用户名，并选择密码、使用其他主机密码、私钥文件或 ssh-agent 认证方式。'),
         helpStep('2', '打开终端', '点击侧栏中的连接即可打开 SSH 终端，支持多标签会话；标签栏右侧的搜索过滤框可按名称、主机、用户名或分组快速过滤并打开/切换连接；连接项右侧的 ↗ 按钮可以使用系统终端打开。'),
         helpStep('3', '传输文件', '点击标签栏右侧的 ⇅ 文件传输图标（或右键标签选择“文件传输”），面板会展开在终端下方并同步当前目录；勾选文件或文件夹（可全选）后点击“下载所选”批量下载，或右键文件/目录选择“下载”；右键任一位置的“上传…”会打开本地选择器，可同时勾选多个文件和文件夹后上传。'),
         helpStep('4', '管理传输', '底部“传输队列”一行会直接显示当前进度与最新信息，点击该行可弹出详情弹框，查看全部任务、取消或重试并处理同名文件冲突。'),
@@ -1083,8 +1069,9 @@
         helpFaq('首次连接时为什么要确认主机指纹？', 'HTerm 使用 ~/.ssh/known_hosts 校验主机身份。首次连接会显示 SHA-256 指纹，核对无误后点击“信任并继续”；如果之后指纹发生变化，会中止连接并给出警告，防止中间人攻击。'),
         helpFaq('密码和私钥口令保存在哪里？', '勾选保存的凭据只会加密写入主进程管理的保险库，界面中不会回显明文。未设置主密码时使用系统安全存储或设备绑定自动解锁；也可以在“安全设置”中设置主密码。'),
         helpFaq('传输时遇到同名文件怎么办？', '传输队列会弹出冲突处理窗口，可以逐项选择跳过、自动重命名或覆盖，也可以勾选“对本任务后续所有冲突使用相同处理方式”。'),
-        helpFaq('标签栏右侧的搜索框和 ⇅ 图标有什么用？', '直接在搜索框输入名称、主机、用户名、分组或端口，下方实时列出匹配的连接（点击后列出全部，不弹出额外输入框），点击或按 Enter 即可打开连接（已有终端标签时直接切换）；⇅ 图标为当前 SSH 标签在终端下方打开并同步当前目录的文件传输面板。原标签下方的信息条已省略，右键标签可以清屏、重连或关闭标签。'),
+        helpFaq('标签栏右侧的搜索框和 ⇅ 图标有什么用？', '直接在搜索框输入名称、主机、用户名、分组或端口，下方实时列出匹配的连接（点击后列出全部，不弹出额外输入框），输入数字时优先显示主机末段数字完全匹配的连接，点击或按 Enter 即可打开连接（已有终端标签时直接切换）；⇅ 图标为当前 SSH 标签在终端下方打开并同步当前目录的文件传输面板。原标签下方的信息条已省略，右键标签可以清屏、重连或关闭标签。'),
         helpFaq('如何切换主题皮肤？', '打开“设置 → 通用”，在“外观”中选择“深色”或“淡色”即可立即切换；选择会保存到数据目录的 ui-state.json，重启后自动恢复，终端配色也会同步切换。'),
+        helpFaq('终端里的命令和目录为什么有颜色？', '终端内置了本地语法高亮，会为提示符、命令名、ls/ll 目录列表（目录、可执行文件、链接、数字与日期）、路径和常见关键字着色；远端自身输出的 ANSI 颜色会原样保留，vim、less、htop 等全屏程序不受影响。'),
         helpFaq('如何排查连接或传输错误？', '点击顶部的“日志”，或在“通用”页打开日志目录，查看 hterm.log 中记录的应用启动、连接和传输信息。')
       ]),
 
@@ -1218,8 +1205,11 @@
     renderWelcome();
   }
 
-  function authLabel(authType) {
-    return authType === 'key' ? '密钥' : (authType === 'agent' ? 'Agent' : '密码');
+  function authLabel(c) {
+    var authType = c && c.authType;
+    if (authType === 'key') return '密钥';
+    if (authType === 'agent') return 'Agent';
+    return c && c.passwordFrom ? '共用密码' : '密码';
   }
 
   function visibleConnections() {
@@ -1519,36 +1509,55 @@
     var hostHint = el('div', { className: 'field-hint host-range-hint' });
     form.appendChild(hostHint);
 
+    // 认证方式与密码区
+    var passwordCandidates = (App.connections || []).filter(function (x) {
+      if (x.id === src.id) return false;
+      if ((x.authType || 'password') !== 'password') return false;
+      return !!x.hasPassword || (isEdit && x.id === src.passwordFrom);
+    });
+    var linkedSource = isEdit && src.passwordFrom ? (App.connections || []).find(function (x) { return x.id === src.passwordFrom; }) : null;
+    var linkedName = linkedSource ? (linkedSource.name || linkedSource.host) : '';
     var authSelect = el('select', { className: 'input' }, [
       el('option', { value: 'password', text: '密码' }),
+      el('option', { value: 'share', text: '使用其他主机密码', disabled: !passwordCandidates.length }),
       el('option', { value: 'key', text: '私钥文件' }),
       el('option', { value: 'agent', text: 'ssh-agent' })
     ]);
-    authSelect.value = src.authType || 'password';
+    authSelect.value = isEdit && src.authType === 'password' && linkedSource ? 'share' : (src.authType || 'password');
 
-    // 密码区
-    var linkedSource = isEdit && src.passwordFrom ? (App.connections || []).find(function (x) { return x.id === src.passwordFrom; }) : null;
-    var linkedName = linkedSource ? (linkedSource.name || linkedSource.host) : '';
-    var pwdInput = el('input', { className: 'input', type: 'password', placeholder: linkedName ? '留空继续共用「' + linkedName + '」的密码' : (isEdit && src.hasPassword ? '已保存密码，留空则保持不变' : '输入密码'), autocomplete: 'new-password' });
+    var pwdInput = el('input', { className: 'input', type: 'password', placeholder: isEdit && src.hasPassword ? '已保存密码，留空则保持不变' : '输入密码', autocomplete: 'new-password' });
     var pwdField = field('密码', pwdInput);
+    var shareSelect = el('select', { className: 'input' }, passwordCandidates.map(function (x) {
+      var baseLabel = x.name || x.host;
+      var target = x.username + '@' + x.host;
+      return el('option', {
+        value: x.id,
+        text: baseLabel === target ? target + ':' + x.port : baseLabel + '（' + target + ':' + x.port + '）'
+      });
+    }));
+    if (src.passwordFrom && passwordCandidates.some(function (x) { return x.id === src.passwordFrom; })) shareSelect.value = src.passwordFrom;
+    var shareHintEl = el('span', { className: 'field-hint', text: '' });
+    var shareField = el('label', { className: 'field' }, [
+      el('span', { className: 'field-label', text: '来源主机' }),
+      shareSelect,
+      shareHintEl
+    ]);
     var authRow = el('div', { className: 'form-grid two auth-row' }, [
       field('认证方式', authSelect),
-      pwdField
+      pwdField,
+      shareField
     ]);
     form.appendChild(authRow);
     var rememberPwd = el('input', { type: 'checkbox' });
     rememberPwd.checked = src.rememberPassword !== false;
     var clearPwd = el('input', { type: 'checkbox' });
-    var unlinkPwd = el('input', { type: 'checkbox' });
+    var pwdHint = el('div', { className: 'field-hint', text: '不勾选“保存”时，每次连接都会弹窗询问密码，密码只用于本次连接。' });
     var pwdSection = el('div', { className: 'auth-section' });
     pwdSection.appendChild(el('div', { className: 'check-row' }, [
       el('label', { className: 'checkline' }, [rememberPwd, ' 加密保存密码到保险库']),
-      isEdit && src.hasPassword && !linkedName ? el('label', { className: 'checkline' }, [clearPwd, ' 清除已保存的密码']) : null,
-      linkedName ? el('label', { className: 'checkline' }, [unlinkPwd, ' 解除与「' + linkedName + '」的密码共用']) : null
+      isEdit && src.hasPassword && !src.passwordFrom ? el('label', { className: 'checkline' }, [clearPwd, ' 清除已保存的密码']) : null
     ]));
-    pwdSection.appendChild(el('div', { className: 'field-hint', text: linkedName
-      ? '当前密码与其他连接共用「' + linkedName + '」：来源连接修改密码后会自动同步；直接输入新密码或勾选解除共用可改为单独保存。'
-      : '不勾选“保存”时，每次连接都会弹窗询问密码，密码只用于本次连接。' }));
+    pwdSection.appendChild(pwdHint);
     form.appendChild(pwdSection);
 
     // 私钥区
@@ -1590,11 +1599,27 @@
 
     function updateAuthSections() {
       var t = authSelect.value;
-      pwdField.classList.toggle('hidden', t !== 'password');
-      authRow.classList.toggle('single-col', t !== 'password');
-      pwdSection.classList.toggle('hidden', t !== 'password');
+      var isPassword = t === 'password';
+      var isShare = t === 'share';
+      pwdField.classList.toggle('hidden', !isPassword);
+      shareField.classList.toggle('hidden', !isShare);
+      authRow.classList.toggle('single-col', t === 'key' || t === 'agent');
+      pwdSection.classList.toggle('hidden', !isPassword);
       keySection.classList.toggle('hidden', t !== 'key');
       agentSection.classList.toggle('hidden', t !== 'agent');
+      if (isPassword) {
+        if (isEdit && src.passwordFrom) pwdInput.placeholder = '输入新密码以解除共用（留空则不保存）';
+        else if (isEdit && src.hasPassword) pwdInput.placeholder = '已保存密码，留空则保持不变';
+        else pwdInput.placeholder = '输入密码';
+        pwdHint.textContent = (isEdit && src.passwordFrom)
+          ? '已解除与其他主机的密码共用；如需单独保存密码，请在“密码”中输入新密码。'
+          : '不勾选“保存”时，每次连接都会弹窗询问密码，密码只用于本次连接。';
+      }
+      if (isShare) {
+        shareHintEl.textContent = (isEdit && linkedSource)
+          ? '共用「' + linkedName + '」密码，来源修改后自动同步；不单独保存本连接密码。'
+          : '共用所选主机密码，来源修改后自动同步；不单独保存本连接密码。';
+      }
     }
     authSelect.addEventListener('change', updateAuthSections);
     updateAuthSections();
@@ -1643,30 +1668,32 @@
 
     async function save() {
       errBox.textContent = '';
+      var authChoice = authSelect.value;
+      var effectiveAuth = authChoice === 'share' ? 'password' : authChoice;
       var profile = {
         id: isEdit ? src.id : undefined,
         name: nameInput.value.trim(), group: groupInput.value.trim(),
         host: hostInput.value.trim(), port: parseInt(portInput.value, 10),
-        username: userInput.value.trim(), authType: authSelect.value,
+        username: userInput.value.trim(), authType: effectiveAuth,
         privateKeyPath: keyInput.value.trim(), agent: agentInput.value.trim(),
         rememberPassword: rememberPwd.checked, rememberPassphrase: rememberPass.checked
       };
       if (!profile.host) { errBox.textContent = '请输入主机地址'; hostInput.focus(); return; }
       if (!profile.username) { errBox.textContent = '请输入用户名'; userInput.focus(); return; }
       if (!Number.isInteger(profile.port) || profile.port < 1 || profile.port > 65535) { errBox.textContent = '端口必须在 1-65535 之间'; portInput.focus(); return; }
-      if (profile.authType === 'key' && !profile.privateKeyPath) { errBox.textContent = '私钥认证需要填写私钥文件路径'; keyInput.focus(); return; }
+      if (effectiveAuth === 'key' && !profile.privateKeyPath) { errBox.textContent = '私钥认证需要填写私钥文件路径'; keyInput.focus(); return; }
       if (/^-/.test(profile.host) || /^-/.test(profile.username)) { errBox.textContent = '主机名和用户名不能以 - 开头'; return; }
       var secretUpdate = {};
-      if (profile.authType === 'password') {
-        var keepShared = !!(linkedName && !unlinkPwd.checked && pwdInput.value === '');
-        if (keepShared) {
-          profile.passwordFrom = src.passwordFrom;
+      if (effectiveAuth === 'password') {
+        if (authChoice === 'share') {
+          if (!shareSelect.value) { errBox.textContent = '请选择要共用密码的来源主机'; shareSelect.focus(); return; }
+          profile.passwordFrom = shareSelect.value;
         } else {
           profile.passwordFrom = '';
-          if (isEdit && !linkedName && clearPwd.checked) secretUpdate.password = null;
+          if (isEdit && !src.passwordFrom && clearPwd.checked) secretUpdate.password = null;
           else if (pwdInput.value !== '') secretUpdate.password = pwdInput.value;
         }
-      } else if (profile.authType === 'key') {
+      } else if (effectiveAuth === 'key') {
         if (isEdit && clearPass.checked) secretUpdate.passphrase = null;
         else if (passInput.value !== '') secretUpdate.passphrase = passInput.value;
       }
@@ -1962,7 +1989,7 @@
           el('div', { className: 'vault-mode-row' }, [
             el('span', { className: 'status-dot ' + (locked ? 'status-closed' : 'status-connected') }),
             el('strong', { text: locked ? '已锁定' : '已解锁' }),
-            el('span', { className: 'mini-chip' + (locked ? '' : ' saved'), text: modeLabel(App.vaultStatus || {}) })
+            el('span', { className: 'mini-chip' + (locked ? '' : (isSecureLevel(App.vaultStatus) ? ' saved' : ' warn')), text: locked ? '需要解锁' : securityLevelLabel(App.vaultStatus || {}) })
           ]),
           el('p', { className: 'muted', text: modeDetail(App.vaultStatus || {}) }),
           el('p', { className: 'muted small', text: '主机密钥校验使用 ~/.ssh/known_hosts；首次连接会显示 SHA-256 指纹供你确认。' }),
@@ -1999,7 +2026,7 @@
       list.appendChild(el('div', { className: 'recent-item' }, [
         el('div', { className: 'recent-main' }, [
           el('div', { className: 'recent-name', text: c.name || c.host }),
-          el('div', { className: 'recent-sub mono', text: c.username + '@' + c.host + ':' + c.port + ' · ' + authLabel(c.authType) })
+          el('div', { className: 'recent-sub mono', text: c.username + '@' + c.host + ':' + c.port + ' · ' + authLabel(c) })
         ]),
         el('div', { className: 'recent-actions' }, [
           el('button', { className: 'btn btn-sm btn-primary-ghost', type: 'button', text: '终端', onclick: function () { openTerminal(c); } }),

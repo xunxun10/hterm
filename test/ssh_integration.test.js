@@ -106,6 +106,11 @@ test('SSH: 主机密钥校验、密码认证、交互终端与退出事件', asy
     var dataP = env.hub.waitFor('term:data', function (d) { return d.termId === opened.termId && /welcome to mock ssh/.test(d.data); });
     var first = await dataP;
     assert.match(first.data, /welcome to mock ssh/);
+    // PTY 必须声明支持 256 色的终端类型，否则远端程序会关闭彩色输出
+    assert.equal(env.server.ptyInfos.length, 1);
+    assert.equal(env.server.ptyInfos[0].term, 'xterm-256color');
+    assert.equal(env.server.ptyInfos[0].cols, 96);
+    assert.equal(env.server.ptyInfos[0].rows, 32);
 
     var echoP = env.hub.waitFor('term:data', function (d) { return d.termId === opened.termId && /hello world\r\n/.test(d.data); });
     assert.equal(env.sessions.writeTerm(opened.termId, 'hello world\n'), true);
