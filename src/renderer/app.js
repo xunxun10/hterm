@@ -42,6 +42,10 @@
     vaultStatus: null,
     minimalMode: false,
     theme: 'dark',
+    sshProtocol: false,
+    sshProtocolRegistered: false,
+    pendingSshLinks: [],
+    sshLinkBusy: false,
     transferModal: null,
     conflictModalJobId: null,
     terminalTabs: null,
@@ -85,6 +89,8 @@
     if (pref.ok && pref.data) {
       App.minimalMode = !!pref.data.minimalMode;
       App.theme = normalizeTheme(pref.data.theme);
+      App.sshProtocol = !!pref.data.sshProtocol;
+      App.sshProtocolRegistered = !!pref.data.sshProtocolRegistered;
     }
     applyTheme();
     applyMinimalMode();
@@ -107,6 +113,7 @@
       await onUnlocked(st.data);
       if (window.location.hash === '#devtools') { /* noop */ }
     }
+    await drainSshLinks();
   };
 
   function bindStaticEvents() {
@@ -166,7 +173,56 @@
       case 'ssh:banner': App.terminalTabs.onBanner(payload.sessionId, payload.message); break;
       case 'sftp:closed': App.sftpTabs.handleClosed(payload); break;
       case 'transfer:update': onTransferUpdate(payload); break;
+      case 'ssh:links-available': drainSshLinks(); break;
       default: break;
+    }
+  }
+
+  // ==================== 浏览器 ssh:// 唤起 ====================
+
+  async function drainSshLinks() {
+    var res = await call('ssh:take-pending');
+    if (!res.ok || !res.data || !Array.isArray(res.data.items) || !res.data.items.length) return;
+    res.data.items.forEach(function (item) { App.pendingSshLinks.push(item); });
+    processNextSshLink();
+  }
+
+  // 只做“预填对话框 / 确认后打开已有连接”，绝不自动连接、绝不执行链接中的路径或命令
+  function processNextSshLink() {
+    if (App.sshLinkBusy || !App.pendingSshLinks.length) return;
+    if (!App.vaultStatus || App.vaultStatus.locked) return;
+    var item = App.pendingSshLinks.shift();
+    if (!item || !item.ok || !item.target) {
+      UI.toast('无法打开 ssh:// 链接：' + ((item && item.error) || '链接格式无效'), 'error');
+      processNextSshLink();
+      return;
+    }
+    var t = item.target;
+    if (item.ignoredPassword) UI.toast('已忽略 ssh:// 链接中的密码，请在连接时手动输入', 'info');
+    App.sshLinkBusy = true;
+    var finished = false;
+    function done() {
+      if (finished) return;
+      finished = true;
+      App.sshLinkBusy = false;
+      processNextSshLink();
+    }
+    var match = (App.connections || []).find(function (c) {
+      return String(c.host) === t.host && Number(c.port) === t.port && (!t.username || c.username === t.username);
+    });
+    var targetText = (t.username ? t.username + '@' : '') + t.host + ':' + t.port;
+    if (match) {
+      UI.confirmDialog({
+        title: '打开 ssh:// 链接',
+        message: '使用已保存的连接“' + (match.name || match.host) + '”打开终端？',
+        detail: '目标：' + targetText + '\nHTerm 只会打开 SSH 终端，不会执行链接中的任何命令。',
+        confirmText: '打开终端'
+      }).then(function (ok) {
+        if (ok) openTerminal(match);
+        done();
+      });
+    } else {
+      openConnectionDialog(null, null, t, done);
     }
   }
 
@@ -636,6 +692,7 @@
     await loadTransfers();
     renderTabs();
     updateViews();
+    processNextSshLink();
   }
 
   function resetWorkspace() {
@@ -666,6 +723,7 @@
     var res = await call('vault:lock');
     if (!res.ok) { UI.toast(res.error.message, 'error'); return; }
     updateVaultPill(res.data);
+    App.pendingSshLinks = [];
     resetWorkspace();
     showUnlockModal(res.data);
   }
@@ -979,6 +1037,45 @@
     return btn;
   }
 
+  function buildSshProtocolCard() {
+    function statusText() {
+      if (!App.sshProtocol) return '未注册：系统不会把 ssh:// 链接交给 HTerm。';
+      return App.sshProtocolRegistered ? '已注册为系统 ssh:// 链接处理程序。' : '已开启但当前未检测到系统注册，可点击“重新注册”。';
+    }
+    var statusEl = el('div', { className: 'field-hint', text: statusText() });
+    var registerBtn = el('button', { className: 'btn btn-sm btn-primary-ghost', type: 'button', text: App.sshProtocol ? '重新注册' : '注册为 ssh:// 处理程序' });
+    var unregisterBtn = el('button', { className: 'btn btn-sm', type: 'button', text: '取消注册' });
+    function refresh() {
+      statusEl.textContent = statusText();
+      registerBtn.textContent = App.sshProtocol ? '重新注册' : '注册为 ssh:// 处理程序';
+      unregisterBtn.classList.toggle('hidden', !App.sshProtocol);
+    }
+    async function setProtocol(enabled) {
+      registerBtn.disabled = true;
+      unregisterBtn.disabled = true;
+      var r = await call('system:set-ssh-protocol', { enabled: enabled });
+      registerBtn.disabled = false;
+      unregisterBtn.disabled = false;
+      if (!r.ok) {
+        UI.toast((r.error && r.error.message) || '设置失败', 'error');
+        return;
+      }
+      App.sshProtocol = !!r.data.enabled;
+      App.sshProtocolRegistered = !!r.data.registered;
+      if (!App.sshProtocol) App.pendingSshLinks = [];
+      refresh();
+      UI.toast(App.sshProtocol ? '已注册为 ssh:// 处理程序' : '已取消 ssh:// 注册', 'success');
+    }
+    registerBtn.addEventListener('click', function () { setProtocol(true); });
+    unregisterBtn.addEventListener('click', function () { setProtocol(false); });
+    refresh();
+    return el('div', { className: 'settings-card' }, [
+      el('p', { className: 'muted small', text: '点击“注册”后，HTerm 才会成为系统处理 ssh:// 链接的程序；启动和安装时都不会自动注册。点击网页或聊天软件中的 ssh://user@host:port 链接会打开 HTerm，只预填主机、端口和用户名，需要手动确认并输入凭据。链接中的路径、查询参数和命令会被拒绝，不会自动连接或执行任何命令；链接中携带的密码会被忽略。' }),
+      el('div', { className: 'settings-actions' }, [registerBtn, unregisterBtn]),
+      statusEl
+    ]);
+  }
+
   function buildSettingsGeneral(goSecurity) {
     var info = App.appInfo || {};
     var st = App.vaultStatus || {};
@@ -994,6 +1091,9 @@
           themeOption('light', '淡色', '清爽浅色，柔和护眼')
         ])
       ]),
+
+      el('div', { className: 'settings-block-title', text: '浏览器唤起' }),
+      buildSshProtocolCard(),
 
       el('div', { className: 'settings-block-title', text: '保险库' }),
       el('div', { className: 'settings-card' }, [
@@ -1072,6 +1172,7 @@
         helpFaq('标签栏右侧的搜索框和 ⇅ 图标有什么用？', '直接在搜索框输入名称、主机、用户名、分组或端口，下方实时列出匹配的连接（点击后列出全部，不弹出额外输入框），输入数字时优先显示主机末段数字完全匹配的连接，点击或按 Enter 即可打开连接（已有终端标签时直接切换）；⇅ 图标为当前 SSH 标签在终端下方打开并同步当前目录的文件传输面板。原标签下方的信息条已省略，右键标签可以清屏、重连或关闭标签。'),
         helpFaq('如何切换主题皮肤？', '打开“设置 → 通用”，在“外观”中选择“深色”或“淡色”即可立即切换；选择会保存到数据目录的 ui-state.json，重启后自动恢复，终端配色也会同步切换。'),
         helpFaq('终端里的命令和目录为什么有颜色？', '终端内置了本地语法高亮，会为提示符、命令名、ls/ll 目录列表（目录、可执行文件、链接、数字与日期）、路径和常见关键字着色；远端自身输出的 ANSI 颜色会原样保留，vim、less、htop 等全屏程序不受影响。'),
+        helpFaq('如何从浏览器用 ssh:// 链接打开 HTerm？', '打开“设置 → 通用”，在“浏览器唤起”中点击“注册为 ssh:// 处理程序”，系统才会把 ssh:// 链接交给 HTerm（启动和安装时不会自动注册；点击“取消注册”可恢复）。链接格式仅支持 ssh://user@host:port（可省略用户名或端口），打开后只会预填新建连接对话框，或在匹配到已保存连接时请你确认后打开终端，不会自动连接。链接中的路径、查询参数和命令会被拒绝，避免执行任意命令；链接中携带的密码会被忽略并提示手动输入。'),
         helpFaq('如何排查连接或传输错误？', '点击顶部的“日志”，或在“通用”页打开日志目录，查看 hterm.log 中记录的应用启动、连接和传输信息。')
       ]),
 
@@ -1482,10 +1583,17 @@
     UI.toast('已使用 ' + res.data.terminal + ' 打开系统终端' + hint, 'success');
   }
 
-  function openConnectionDialog(existing, onSaved) {
+  function openConnectionDialog(existing, onSaved, prefill, onClosed) {
     if (!App.vaultStatus || App.vaultStatus.locked) { UI.toast('请先解锁保险库', 'info'); return; }
     var isEdit = !!existing;
     var src = existing || { name: '', group: '', host: '', port: 22, username: '', authType: 'password', privateKeyPath: '', agent: '', rememberPassword: true, rememberPassphrase: true };
+    if (!existing && prefill && typeof prefill === 'object') {
+      src.host = prefill.host || '';
+      src.port = prefill.port || 22;
+      src.username = prefill.username || '';
+    }
+    var fromSshLink = !isEdit && !!prefill;
+    var closedBySave = false;
     var form = el('form', { className: 'form-box', id: 'conn-form', autocomplete: 'off' });
     var saveBtn = null;
     function field(label, input, hint) {
@@ -1508,6 +1616,9 @@
     ]));
     var hostHint = el('div', { className: 'field-hint host-range-hint' });
     form.appendChild(hostHint);
+    if (fromSshLink) {
+      form.appendChild(el('div', { className: 'field-hint', text: '来自 ssh:// 链接：仅预填主机、端口和用户名，不会自动连接或执行链接中的任何路径与命令。' }));
+    }
 
     // 认证方式与密码区
     var passwordCandidates = (App.connections || []).filter(function (x) {
@@ -1701,6 +1812,7 @@
       var res = await call('connections:save', { profile: profile, secretUpdate: secretUpdate });
       saveBtn.disabled = false;
       if (!res.ok) { errBox.textContent = res.error.message || '保存失败'; return; }
+      closedBySave = true;
       modal.close();
       var createdData = res.data || {};
       if (!isEdit && createdData.created > 1 && Array.isArray(createdData.hosts) && createdData.hosts.length) {
@@ -1710,6 +1822,7 @@
       }
       await loadConnections();
       if (typeof onSaved === 'function') onSaved(res.data);
+      if (typeof onClosed === 'function') onClosed();
     }
 
     form.addEventListener('submit', function (e) { e.preventDefault(); save(); });
@@ -1735,7 +1848,11 @@
     }
     var modal = UI.showModal({
       title: isEdit ? '编辑连接' : '新建连接', content: form, className: 'modal-wide',
-      footer: [delBtn, el('span', { className: 'grow' }), cancelBtn, saveBtn]
+      footer: [delBtn, el('span', { className: 'grow' }), cancelBtn, saveBtn],
+      onClose: function () {
+        if (closedBySave) return;
+        if (typeof onClosed === 'function') onClosed();
+      }
     });
     if (!isEdit) delBtn.style.display = 'none';
     applyHostPreview();

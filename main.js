@@ -15,6 +15,7 @@ const { AppError, toPublicError } = require('./util/errors');
 const MyLog = require('./util/my_log');
 const { rjoin, rdirname, rbasename, safeLocalName } = require('./util/path_util');
 const { openSystemTerminal } = require('./util/system_terminal');
+const { extractSshLinks } = require('./module/ssh_url');
 
 const APP_NAME = 'HTerm';
 const GITHUB_URL = 'https://github.com/xunxun10/hterm';
@@ -24,6 +25,11 @@ app.setName(APP_NAME);
 var lastDownloadDir = '';
 var minimalMode = false;
 var theme = 'dark';
+var sshProtocolEnabled = false;
+var pendingSshLinks = [];
+var rendererReady = false;
+var earlySshUrls = [];
+var initialArgv = process.argv.slice();
 var mainWindow = null;
 var localDataDir = '';
 var logDir = '';
@@ -94,6 +100,7 @@ function loadUiState() {
   lastDownloadDir = '';
   minimalMode = false;
   theme = 'dark';
+  sshProtocolEnabled = false;
   try {
     var data = JSON.parse(fs.readFileSync(uiStatePath(), 'utf8'));
     if (data && typeof data.lastDownloadDir === 'string' && data.lastDownloadDir.trim()) {
@@ -101,15 +108,74 @@ function loadUiState() {
     }
     if (data && data.minimalMode === true) minimalMode = true;
     if (data && data.theme === 'light') theme = 'light';
+    if (data && data.sshProtocol === true) sshProtocolEnabled = true;
   } catch (e) {}
 }
 
 function saveUiState() {
   try {
-    fs.writeFileSync(uiStatePath(), JSON.stringify({ lastDownloadDir: lastDownloadDir, minimalMode: !!minimalMode, theme: theme }, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.writeFileSync(uiStatePath(), JSON.stringify({
+      lastDownloadDir: lastDownloadDir,
+      minimalMode: !!minimalMode,
+      theme: theme,
+      sshProtocol: !!sshProtocolEnabled
+    }, null, 2), { encoding: 'utf8', mode: 0o600 });
   } catch (e) {
     MyLog.warn('save ui state failed', { error: e && e.message });
   }
+}
+
+// ==================== ssh:// 协议唤起 ====================
+
+function sshProtocolClientArgs() {
+  // 开发模式（electron .）在 Windows 上必须把应用入口路径写入注册表命令行
+  if (process.platform === 'win32' && !app.isPackaged) {
+    return [process.argv[1] ? path.resolve(process.argv[1]) : __dirname];
+  }
+  return [];
+}
+
+function setSshProtocolClient(enabled) {
+  try {
+    var args = sshProtocolClientArgs();
+    if (enabled) {
+      if (process.platform === 'win32') return app.setAsDefaultProtocolClient('ssh', process.execPath, args);
+      return app.setAsDefaultProtocolClient('ssh');
+    }
+    if (process.platform === 'win32') return app.removeAsDefaultProtocolClient('ssh', process.execPath, args);
+    return app.removeAsDefaultProtocolClient('ssh');
+  } catch (e) {
+    MyLog.warn('ssh protocol register failed', { error: e && e.message });
+    return false;
+  }
+}
+
+function isSshProtocolClient() {
+  try {
+    if (process.platform === 'win32') return app.isDefaultProtocolClient('ssh', process.execPath, sshProtocolClientArgs());
+    return app.isDefaultProtocolClient('ssh');
+  } catch (e) { return false; }
+}
+
+function collectSshLinks(args) {
+  if (!sshProtocolEnabled) return;
+  var parsed = extractSshLinks(args);
+  if (!parsed.length) return;
+  parsed.forEach(function (item) {
+    if (item.ok) {
+      MyLog.info('ssh url received', { host: item.target.host, port: item.target.port, username: item.target.username });
+    } else {
+      MyLog.warn('ssh url rejected', { error: item.error });
+    }
+    if (pendingSshLinks.length < 20) pendingSshLinks.push(item);
+  });
+  notifySshLinks();
+}
+
+function notifySshLinks() {
+  if (!pendingSshLinks.length) return;
+  if (!rendererReady || !mainWindow || mainWindow.isDestroyed()) return;
+  sendEvent('ssh:links-available', { count: pendingSshLinks.length });
 }
 
 function getLastDownloadDir() {
@@ -135,7 +201,35 @@ function rememberDownloadDir(dir) {
 }
 
 wrap('ui:get', async function () {
-  return { lastDownloadDir: getLastDownloadDir(), minimalMode: !!minimalMode, theme: theme };
+  return {
+    lastDownloadDir: getLastDownloadDir(),
+    minimalMode: !!minimalMode,
+    theme: theme,
+    sshProtocol: !!sshProtocolEnabled,
+    sshProtocolRegistered: sshProtocolEnabled ? isSshProtocolClient() : false
+  };
+});
+
+wrap('system:set-ssh-protocol', async function (p) {
+  var enabled = !!(p && p.enabled);
+  if (enabled) {
+    if (!setSshProtocolClient(true)) {
+      throw new AppError('PROTOCOL_REGISTER_FAILED', '无法注册 ssh:// 协议，请检查系统权限或手动将 HTerm 设为 ssh 链接的默认程序');
+    }
+  } else {
+    setSshProtocolClient(false);
+    pendingSshLinks = [];
+  }
+  sshProtocolEnabled = enabled;
+  saveUiState();
+  MyLog.info('ssh protocol toggled', { enabled: enabled });
+  return { enabled: sshProtocolEnabled, registered: enabled ? isSshProtocolClient() : false };
+});
+
+wrap('ssh:take-pending', async function () {
+  var items = pendingSshLinks.slice();
+  pendingSshLinks = [];
+  return { items: items };
 });
 
 wrap('ui:set-minimal', async function (p) {
@@ -552,6 +646,7 @@ async function initBackend() {
 }
 
 async function createWindow() {
+  rendererReady = false;
   var iconPath = process.platform === 'win32' ? path.join(__dirname, 'res/img/hterm.ico') : path.join(__dirname, 'res/img/hterm.png');
   var icon = undefined;
   try {
@@ -584,7 +679,11 @@ async function createWindow() {
       try { transfers.cancelAll(); } catch (err) {}
     }
   });
-  mainWindow.on('closed', function () { mainWindow = null; });
+  mainWindow.on('closed', function () { mainWindow = null; rendererReady = false; });
+  mainWindow.webContents.on('did-finish-load', function () {
+    rendererReady = true;
+    notifySshLinks();
+  });
   mainWindow.webContents.on('will-navigate', function (e) { e.preventDefault(); });
   mainWindow.webContents.setWindowOpenHandler(function () { return { action: 'deny' }; });
   mainWindow.webContents.on('before-input-event', function (event, input) {
@@ -620,6 +719,9 @@ ipcMain.handle('hterm:invoke', async function (event, msg) {
 
 app.whenReady().then(async function () {
   await initBackend();
+  // 仅在用户点击“注册”时才写入系统协议注册表，启动时不自动注册
+  if (earlySshUrls.length) { collectSshLinks(earlySshUrls); earlySshUrls = []; }
+  collectSshLinks(initialArgv);
   await createWindow();
 }).catch(function (e) {
   MyLog.error('startup failed', e && e.message, e && e.stack);
@@ -627,12 +729,20 @@ app.whenReady().then(async function () {
   app.quit();
 });
 
-app.on('second-instance', function () {
+app.on('second-instance', function (event, commandLine) {
   if (mainWindow) {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
   }
+  collectSshLinks(commandLine || []);
+});
+
+// macOS 通过 open-url 传递协议链接（Windows/Linux 走命令行参数）
+app.on('open-url', function (event, url) {
+  event.preventDefault();
+  if (!app.isReady()) earlySshUrls.push(url);
+  else collectSshLinks([url]);
 });
 
 app.on('activate', function () {

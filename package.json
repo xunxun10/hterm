@@ -65,7 +65,15 @@
       ],
       "icon": "res/img/hterm.png",
       "category": "Network",
-      "executableName": "hterm"
+      "executableName": "hterm",
+      "protocols": [
+        {
+          "name": "HTerm",
+          "schemes": [
+            "ssh"
+          ]
+        }
+      ]
     }
   }
 }
