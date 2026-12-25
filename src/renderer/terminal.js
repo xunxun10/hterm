@@ -1,0 +1,1075 @@
+'use strict';
+
+(function () {
+  var UI = window.UI;
+
+  var TERMINAL_THEMES = {
+    dark: {
+      background: '#0a1120', foreground: '#dbe7f5', cursor: '#5eead4', cursorAccent: '#0a1120',
+      selectionBackground: 'rgba(94, 234, 212, 0.28)',
+      black: '#0b1220', red: '#f87171', green: '#4ade80', yellow: '#fbbf24', blue: '#60a5fa',
+      magenta: '#c084fc', cyan: '#22d3ee', white: '#e2e8f0',
+      brightBlack: '#64748b', brightRed: '#fca5a5', brightGreen: '#86efac', brightYellow: '#fde68a',
+      brightBlue: '#93c5fd', brightMagenta: '#d8b4fe', brightCyan: '#67e8f9', brightWhite: '#f8fafc'
+    },
+    light: {
+      background: '#f8fafc', foreground: '#1f2d45', cursor: '#0f9f8f', cursorAccent: '#f8fafc',
+      selectionBackground: 'rgba(15, 159, 143, 0.24)',
+      black: '#1e293b', red: '#c81e1e', green: '#15803d', yellow: '#a16207', blue: '#1d4ed8',
+      magenta: '#7e22ce', cyan: '#0e7490', white: '#475569',
+      brightBlack: '#64748b', brightRed: '#991b1b', brightGreen: '#166534', brightYellow: '#854d0e',
+      brightBlue: '#1e40af', brightMagenta: '#6b21a8', brightCyan: '#155e75', brightWhite: '#0f172a'
+    }
+  };
+
+  function terminalTheme(name) {
+    var src = TERMINAL_THEMES[name === 'light' ? 'light' : 'dark'];
+    var out = {};
+    Object.keys(src).forEach(function (k) { out[k] = src[k]; });
+    return out;
+  }
+
+  function parseOsc7(data) {
+    var s = String(data || '').trim();
+    if (!s) return '';
+    var rest = '';
+    if (s.indexOf('file://') === 0) {
+      rest = s.slice(7);
+      if (rest.charAt(0) !== '/') {
+        var slash = rest.indexOf('/');
+        if (slash < 0) return '';
+        rest = rest.slice(slash);
+      }
+    } else if (s.charAt(0) === '/') {
+      rest = s;
+    } else {
+      return '';
+    }
+    var out = rest;
+    try { out = decodeURIComponent(rest); } catch (e) {}
+    if (/[\x00-\x1f]/.test(out)) return '';
+    return out;
+  }
+
+  function normalizePosix(p) {
+    var s = String(p || '');
+    if (!s) return '';
+    var abs = s.charAt(0) === '/';
+    var parts = s.split('/');
+    var out = [];
+    parts.forEach(function (seg) {
+      if (!seg || seg === '.') return;
+      if (seg === '..') {
+        if (out.length && out[out.length - 1] !== '..') out.pop();
+        else if (!abs) out.push('..');
+      } else out.push(seg);
+    });
+    if (abs) return '/' + out.join('/');
+    return out.join('/') || '.';
+  }
+
+  function parseCdLine(line) {
+    var s = String(line || '').trim();
+    if (!s) return null;
+    if (/[;&|`$<>]/.test(s)) return null;
+    var m = /^(cd|pushd)(?:\s+(.*))?$/.exec(s);
+    if (!m) return null;
+    var arg = (m[2] || '').trim();
+    if (!arg) return { cmd: m[1], arg: '' };
+    var out = '';
+    var quote = '';
+    for (var i = 0; i < arg.length; i++) {
+      var ch = arg.charAt(i);
+      if (quote) {
+        if (ch === quote) quote = '';
+        else if (ch === '\\' && quote === '"' && i + 1 < arg.length) { out += arg.charAt(++i); }
+        else out += ch;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '\\' && i + 1 < arg.length) {
+        out += arg.charAt(++i);
+      } else if (/\s/.test(ch)) {
+        break;
+      } else {
+        out += ch;
+      }
+    }
+    return { cmd: m[1], arg: out };
+  }
+
+  function TerminalTabs(app) {
+    this.app = app;
+    this.tabs = new Map();
+    this.container = document.getElementById('terminal-container');
+  }
+
+  TerminalTabs.prototype.open = function (connection, options) {
+    options = options || {};
+    var self = this;
+    var baseTitle = connection.name || (connection.username + '@' + connection.host);
+    var tab = this.app.addTab({
+      type: 'term', title: baseTitle,
+      icon: '>_', connectionId: connection.id, status: 'connecting',
+      hostTail: this.app.hostTail(connection.host),
+      tooltip: baseTitle + ' · ' + connection.username + '@' + connection.host + ':' + connection.port
+    });
+    tab.connection = connection;
+    tab.termId = null;
+    tab.sessionId = '';
+    tab.attempt = 0;
+    tab.disposed = false;
+    tab.connecting = false;
+    tab.remoteHome = '';
+    tab.cwd = '';
+    tab.prevCwd = '';
+    tab._lineBuf = '';
+    tab._sftp = null;
+    tab.sshStack = [];
+    tab.baseTarget = null;
+    tab.activeTarget = null;
+    tab.pendingTransfer = options.openTransfer ? { remotePath: options.remotePath || '' } : null;
+    tab._stateGen = 0;
+    tab._probePromise = null;
+    tab._probePending = false;
+
+    var view = UI.el('section', { className: 'view view-term hidden', dataset: { tabId: tab.id } });
+    var host = UI.el('div', { className: 'term-host' });
+    var overlay = UI.el('div', { className: 'term-overlay hidden' });
+    var wrap = UI.el('div', { className: 'term-wrap' }, [host, overlay]);
+    var transferPane = UI.el('div', { className: 'term-sftp hidden' });
+    var body = UI.el('div', { className: 'term-body' }, [wrap, transferPane]);
+    view.appendChild(body);
+    this.container.appendChild(view);
+    tab.viewEl = view;
+    tab.termBodyEl = body;
+    tab.termHost = host;
+    tab.overlay = overlay;
+    tab.transferPaneEl = transferPane;
+    tab.baseTarget = this._makeBaseTarget(tab);
+    tab.activeTarget = tab.baseTarget;
+    this.tabs.set(tab.id, tab);
+    this._createTerminal(tab);
+    this.app.activateTab(tab.id);
+    this._attemptOpen(tab, null);
+    return tab;
+  };
+
+  TerminalTabs.prototype._makeBaseTarget = function (tab) {
+    var c = tab.connection || {};
+    var label = c.name || ((c.username || '') + '@' + (c.host || ''));
+    return {
+      nested: false,
+      key: 'base:' + (c.id || ((c.username || '') + '@' + (c.host || '') + ':' + (c.port || 22))),
+      connectionId: c.id || '',
+      host: c.host || '',
+      port: parseInt(c.port, 10) || 22,
+      username: c.username || '',
+      name: label,
+      connection: c,
+      jump: null
+    };
+  };
+
+  TerminalTabs.prototype._currentTarget = function (tab) {
+    if (!tab.activeTarget) tab.activeTarget = tab.baseTarget || this._makeBaseTarget(tab);
+    return tab.activeTarget;
+  };
+
+  TerminalTabs.prototype._findSavedTarget = function (host, port, username) {
+    var list = (window.App && window.App.connections) || [];
+    var normHost = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+    var normPort = parseInt(port, 10) || 22;
+    var matches = list.filter(function (c) {
+      var h = String(c.host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+      return h === normHost && (parseInt(c.port, 10) || 22) === normPort;
+    });
+    if (!matches.length) return null;
+    var exact = null;
+    matches.forEach(function (c) {
+      if (!exact && String(c.username || '').trim() === String(username || '').trim()) exact = c;
+    });
+    return exact || matches[0];
+  };
+
+  TerminalTabs.prototype._makeNestedTarget = function (tab, parent, info, parentSessionId, depth) {
+    var host = String(info.host || '').trim().replace(/^\[|\]$/g, '');
+    var port = parseInt(info.port, 10) || 22;
+    var username = String(info.username || parent.username || tab.connection.username || '').trim();
+    if (!host || !username || !parentSessionId) return null;
+    var saved = this._findSavedTarget(host, port, username);
+    var savedId = saved ? (saved.id || '') : '';
+    var base = tab.connection || {};
+    var baseLabel = base.name || ((base.username || '') + '@' + (base.host || ''));
+    var viaLabel = parent.nested ? ((parent.connection && parent.connection.name) || (parent.username + '@' + parent.host)) : baseLabel;
+    var pseudo = {
+      id: savedId,
+      name: (saved && saved.name) || (username + '@' + host),
+      host: host,
+      port: port,
+      username: username,
+      authType: saved ? (saved.authType || 'password') : 'agent',
+      nested: true,
+      allowPasswordRetry: true,
+      viaLabel: viaLabel
+    };
+    var jump = {
+      sessionId: parentSessionId,
+      connectionId: savedId,
+      host: host,
+      port: port,
+      username: username
+    };
+    return {
+      nested: true,
+      depth: depth,
+      parentKey: parent.key,
+      key: 'nested:' + parent.key + '>' + host.toLowerCase() + ':' + port + ':' + username + ':' + savedId,
+      connectionId: savedId,
+      host: host,
+      port: port,
+      username: username,
+      name: username + '@' + host,
+      connection: pseudo,
+      jump: jump,
+      detectionStartMs: info.startMs || 0,
+      resolvedBy: info.resolvedBy || '',
+      proxyJump: info.proxyJump || '',
+      controlSessionId: '',
+      controlHoldId: '',
+      controlState: 'idle',
+      controlError: '',
+      _controlSeq: 0,
+      cwd: '',
+      prevCwd: '',
+      remoteHome: ''
+    };
+  };
+
+  TerminalTabs.prototype._sameNestedTarget = function (node, parent, info) {
+    if (!node || !parent) return false;
+    if (node.parentKey !== parent.key) return false;
+    return node.host.toLowerCase() === String(info.host || '').trim().replace(/^\[|\]$/g, '').toLowerCase() &&
+      node.port === (parseInt(info.port, 10) || 22) &&
+      node.username === String(info.username || '').trim();
+  };
+
+  TerminalTabs.prototype._activateTarget = function (tab, next) {
+    var old = tab.activeTarget;
+    if (old) {
+      old.cwd = tab.cwd;
+      old.prevCwd = tab.prevCwd;
+      old.remoteHome = tab.remoteHome;
+    }
+    tab.activeTarget = next;
+    tab.cwd = next.cwd || '';
+    tab.prevCwd = next.prevCwd || '';
+    tab.remoteHome = next.remoteHome || '';
+  };
+
+  TerminalTabs.prototype._applyTargetUi = function (tab) {
+    var target = this._currentTarget(tab);
+    var base = tab.connection || {};
+    var baseLabel = base.name || ((base.username || '') + '@' + (base.host || ''));
+    var stack = tab.sshStack || [];
+    if (target.nested && stack.length) {
+      var chain = [baseLabel];
+      stack.forEach(function (t) { chain.push(t.name + (t.port !== 22 ? ':' + t.port : '')); });
+      tab.title = chain.join(' → ');
+      tab.hostTail = (window.App && typeof window.App.hostTail === 'function') ? window.App.hostTail(target.host) : tab.hostTail;
+      var hops = [baseLabel + '（' + base.username + '@' + base.host + ':' + base.port + '）'];
+      stack.forEach(function (t) { hops.push(t.name + ':' + t.port); });
+      tab.tooltip = '当前 SSH 层次：' + hops.join(' → ') + '（自动识别，文件传输跟随最内层目标）';
+    } else {
+      tab.title = baseLabel;
+      tab.hostTail = (window.App && typeof window.App.hostTail === 'function') ? window.App.hostTail(base.host) : '';
+      tab.tooltip = baseLabel + ' · ' + base.username + '@' + base.host + ':' + base.port;
+    }
+    if (window.App && typeof window.App.refreshTabDisplay === 'function') window.App.refreshTabDisplay(tab);
+    this._updateTransferMenu(tab);
+  };
+
+  TerminalTabs.prototype._releaseNodeControl = function (tab, node) {
+    if (!node) return;
+    node._controlSeq = (node._controlSeq || 0) + 1;
+    var sessionId = node.controlSessionId;
+    var holdId = node.controlHoldId;
+    node.controlSessionId = '';
+    node.controlHoldId = '';
+    node.controlState = 'idle';
+    if (sessionId && holdId) {
+      window.hterm.invoke('ssh:session-release', { sessionId: sessionId, holdId: holdId }).catch(function () {});
+    }
+  };
+
+  TerminalTabs.prototype._resetTargetState = function (tab) {
+    tab._stateGen = (tab._stateGen || 0) + 1;
+    tab._probePromise = null;
+    tab._probePending = false;
+    (tab.sshStack || []).forEach(function (node) {
+      node._controlSeq = (node._controlSeq || 0) + 1;
+      if (node.controlSessionId && node.controlHoldId) {
+        window.hterm.invoke('ssh:session-release', { sessionId: node.controlSessionId, holdId: node.controlHoldId }).catch(function () {});
+      }
+      node.controlSessionId = '';
+      node.controlHoldId = '';
+      node.controlState = 'idle';
+    });
+    tab.sshStack = [];
+    if (!tab.baseTarget) tab.baseTarget = this._makeBaseTarget(tab);
+    tab.baseTarget.cwd = '';
+    tab.baseTarget.prevCwd = '';
+    tab.baseTarget.remoteHome = '';
+    tab.activeTarget = tab.baseTarget;
+    tab.cwd = '';
+    tab.prevCwd = '';
+    tab.remoteHome = '';
+    tab._lineBuf = '';
+    this._applyTargetUi(tab);
+  };
+
+  TerminalTabs.prototype._truncateTargets = function (tab, depth, gen) {
+    if (!tab.sshStack || tab.sshStack.length <= depth) return;
+    if (gen !== undefined && tab._stateGen !== gen) return;
+    var oldActive = this._currentTarget(tab);
+    var removed = tab.sshStack.splice(depth);
+    var self = this;
+    removed.forEach(function (node) { self._releaseNodeControl(tab, node); });
+    var next = tab.sshStack.length ? tab.sshStack[tab.sshStack.length - 1] : (tab.baseTarget || this._makeBaseTarget(tab));
+    this._activateTarget(tab, next);
+    this._onTargetChanged(tab, oldActive, next, 'leave');
+  };
+
+  TerminalTabs.prototype._onTargetChanged = function (tab, from, to, direction) {
+    var changed = !from || !to || from.key !== to.key;
+    if (changed && tab._sftp) this._closeTransfer(tab);
+    this._applyTargetUi(tab);
+    if (!changed) return;
+    var base = tab.connection || {};
+    var baseLabel = base.name || ((base.username || '') + '@' + (base.host || ''));
+    var label = to.nested ? (to.username + '@' + to.host + ':' + to.port) : (baseLabel + '（' + base.username + '@' + base.host + ':' + base.port + '）');
+    if (direction === 'enter') {
+      var prefix = to.depth > 1 ? '已识别当前最内层 SSH 目标 ' : '已识别当前嵌套 SSH 目标 ';
+      UI.toast(prefix + label + '，文件传输将跟随该主机', 'info', 3600);
+    } else {
+      UI.toast('当前已在嵌套 SSH 之外，文件传输将使用 ' + label, 'info', 3200);
+    }
+  };
+
+  TerminalTabs.prototype._runProbeChain = function (tab) {
+    var self = this;
+    if (tab._probePromise) {
+      tab._probePending = true;
+      return tab._probePromise;
+    }
+    if (tab.disposed || !tab.sessionId || tab.status !== 'connected') return Promise.resolve();
+    var gen = tab._stateGen;
+    var run = this._reconcileTargets(tab, gen).catch(function () {}).then(function () {
+      if (tab._probePromise === run) tab._probePromise = null;
+      if (tab._probePending) {
+        tab._probePending = false;
+        if (!tab.disposed && tab._stateGen === gen && tab.sessionId && tab.status === 'connected') {
+          return self._runProbeChain(tab);
+        }
+      }
+    });
+    tab._probePromise = run;
+    return run;
+  };
+
+  TerminalTabs.prototype._reconcileTargets = async function (tab, gen) {
+    var depth = 0;
+    while (true) {
+      if (tab.disposed || tab.status !== 'connected' || !tab.sessionId || tab._stateGen !== gen) return;
+      var sessionId = '';
+      var mode = 'base';
+      var startHintMs = 0;
+      var parentControlSession = '';
+      if (depth > 0) {
+        var parentNode = tab.sshStack[depth - 1];
+        if (!parentNode || parentNode.controlState !== 'ready' || !parentNode.controlSessionId) return;
+        sessionId = parentNode.controlSessionId;
+        mode = 'nested';
+        startHintMs = parentNode.detectionStartMs || 0;
+        parentControlSession = sessionId;
+      } else {
+        sessionId = tab.sessionId;
+      }
+      var res = null;
+      try {
+        res = await window.hterm.invoke('ssh:probe-state', {
+          sessionId: sessionId, mode: mode, startHintMs: startHintMs
+        });
+      } catch (e) {
+        res = null;
+      }
+      if (tab.disposed || tab.status !== 'connected' || tab._stateGen !== gen || !tab.sessionId) return;
+      if (depth > 0) {
+        var checkParent = tab.sshStack[depth - 1];
+        if (!checkParent || checkParent.controlState !== 'ready' || checkParent.controlSessionId !== parentControlSession) return;
+      }
+      if (!res || !res.ok) {
+        if (depth > 0) {
+          var failedParent = tab.sshStack[depth - 1];
+          var code = res && res.error && res.error.code;
+          if (failedParent && (code === 'SESSION_CLOSED' || code === 'SESSION_MISMATCH')) {
+            this._releaseNodeControl(tab, failedParent);
+            this._truncateTargets(tab, depth, gen);
+          }
+        }
+        return;
+      }
+      var info = res.data || {};
+      if (!info.supported) return;
+      var ssh = info.ssh || null;
+      if (!ssh) {
+        if (tab.sshStack.length > depth) this._truncateTargets(tab, depth, gen);
+        return;
+      }
+      var parent = depth === 0 ? (tab.baseTarget || this._makeBaseTarget(tab)) : tab.sshStack[depth - 1];
+      var parentSessionId = depth === 0 ? tab.sessionId : parent.controlSessionId;
+      if (!parent || !parentSessionId) return;
+      var existing = tab.sshStack[depth];
+      if (existing && this._sameNestedTarget(existing, parent, ssh)) {
+        existing.detectionStartMs = ssh.startMs || existing.detectionStartMs;
+        existing.resolvedBy = ssh.resolvedBy || existing.resolvedBy;
+        existing.proxyJump = ssh.proxyJump || existing.proxyJump;
+        if (existing.controlState === 'idle') this._ensureControl(tab, existing, gen);
+        if (existing.controlState !== 'ready' || !existing.controlSessionId) return;
+        depth++;
+        continue;
+      }
+      if (tab.sshStack.length > depth) this._truncateTargets(tab, depth, gen);
+      var node = this._makeNestedTarget(tab, parent, ssh, parentSessionId, depth);
+      if (!node) return;
+      var oldActive = this._currentTarget(tab);
+      tab.sshStack.push(node);
+      this._activateTarget(tab, node);
+      this._onTargetChanged(tab, oldActive, node, 'enter');
+      this._ensureControl(tab, node, gen);
+      return;
+    }
+  };
+
+  TerminalTabs.prototype._ensureControl = function (tab, node, gen) {
+    if (!node || tab.disposed) return;
+    if (node.controlState === 'opening' || node.controlState === 'ready' || node.controlState === 'adopting') return;
+    var seq = (node._controlSeq || 0) + 1;
+    node._controlSeq = seq;
+    node.controlState = 'opening';
+    node.controlError = '';
+    window.hterm.invoke('ssh:control-open', { jump: Object.assign({}, node.jump) }).then(function (res) {
+      var data = res && res.ok ? (res.data || {}) : null;
+      var alive = !tab.disposed && tab._stateGen === gen && tab.status === 'connected' &&
+        tab.sshStack.indexOf(node) >= 0 && node._controlSeq === seq;
+      if (!data) {
+        if (!alive) return;
+        node.controlState = 'deferred';
+        node.controlError = (res && res.error && res.error.message) || '后台检测连接未建立';
+        return;
+      }
+      if (!alive) {
+        if (data.sessionId && data.holdId) {
+          window.hterm.invoke('ssh:session-release', { sessionId: data.sessionId, holdId: data.holdId }).catch(function () {});
+        }
+        return;
+      }
+      node.controlSessionId = data.sessionId || '';
+      node.controlHoldId = data.holdId || '';
+      node.controlState = node.controlSessionId ? 'ready' : 'deferred';
+    }).catch(function () {
+      if (node._controlSeq !== seq) return;
+      if (tab.disposed || tab._stateGen !== gen || tab.sshStack.indexOf(node) < 0) return;
+      node.controlState = 'deferred';
+      node.controlError = '后台检测连接失败';
+    });
+  };
+
+  TerminalTabs.prototype._adoptControl = async function (tab, node, sessionId, gen) {
+    if (!node || !sessionId || tab.disposed) return false;
+    if (node.controlSessionId === sessionId && node.controlState === 'ready' && node.controlHoldId) return true;
+    if (node.controlSessionId === sessionId) {
+      // 已有同会话但尚未持有：继续向下执行 retain
+      node._controlSeq = (node._controlSeq || 0) + 1;
+      node.controlState = 'adopting';
+    } else {
+      if (node.controlSessionId && node.controlHoldId) {
+        window.hterm.invoke('ssh:session-release', { sessionId: node.controlSessionId, holdId: node.controlHoldId }).catch(function () {});
+      }
+      node._controlSeq = (node._controlSeq || 0) + 1;
+      node.controlSessionId = sessionId;
+      node.controlHoldId = '';
+      node.controlState = 'adopting';
+    }
+    var res;
+    try {
+      res = await window.hterm.invoke('ssh:session-retain', { sessionId: sessionId });
+    } catch (e) {
+      res = null;
+    }
+    var alive = !tab.disposed && tab._stateGen === gen && tab.sshStack.indexOf(node) >= 0 && node.controlSessionId === sessionId;
+    if (!res || !res.ok || !res.data) {
+      if (alive) {
+        node.controlSessionId = '';
+        node.controlHoldId = '';
+        node.controlState = 'deferred';
+      }
+      return false;
+    }
+    if (!alive) {
+      window.hterm.invoke('ssh:session-release', { sessionId: sessionId, holdId: res.data.holdId }).catch(function () {});
+      return false;
+    }
+    node.controlHoldId = res.data.holdId;
+    node.controlState = 'ready';
+    return true;
+  };
+
+  TerminalTabs.prototype._updateTransferMenu = function (tab) {
+    if (this.app && typeof this.app.updateTabbarTransfer === 'function') this.app.updateTabbarTransfer();
+  };
+
+  TerminalTabs.prototype._setCwd = function (tab, path) {
+    if (!path || path.charAt(0) !== '/') return;
+    if (tab.cwd !== path) {
+      tab.prevCwd = tab.cwd || '';
+      tab.cwd = path;
+      this._currentTarget(tab).cwd = path;
+    }
+    this._updateTransferMenu(tab);
+  };
+
+  TerminalTabs.prototype._openSftpAt = async function (tab, remotePath) {
+    var self = this;
+    if (tab.disposed) return;
+    if (!tab.sessionId || tab.status !== 'connected') {
+      UI.toast('请等待 SSH 连接成功后再打开文件传输', 'info');
+      return;
+    }
+    // 仅在触发文件传输时探测一次当前 SSH 层次，避免后台定时探测对终端造成干扰
+    await this._runProbeChain(tab);
+    if (tab.disposed) return;
+    if (!tab.sessionId || tab.status !== 'connected') {
+      UI.toast('请等待 SSH 连接成功后再打开文件传输', 'info');
+      return;
+    }
+    var activeTarget = this._currentTarget(tab);
+    var remoteTarget = remotePath || tab.cwd || tab.remoteHome || '';
+    // 面板已打开且在线、目标主机未变化：每次点击都同步到终端当前目录
+    if (tab._sftp && !tab._sftp.disposed && tab._sftp.online && tab._sftp.targetKey === activeTarget.key) {
+      tab.transferPaneEl.classList.remove('hidden');
+      tab.termBodyEl.classList.add('with-transfer');
+      this.app.sftpTabs.syncPath(tab._sftp, remoteTarget);
+      this._updateTransferMenu(tab);
+      this.fitTab(tab);
+      try { tab.term.focus(); } catch (e) {}
+      return;
+    }
+    if (tab._sftp) this._closeTransfer(tab);
+    tab.transferPaneEl.classList.remove('hidden');
+    tab.termBodyEl.classList.add('with-transfer');
+    var openedKey = activeTarget.key;
+    var openedGen = tab._stateGen;
+    var onHome = function (home) {
+      if (tab.disposed) return;
+      var cur = self._currentTarget(tab);
+      if (cur.key !== openedKey) return;
+      if (home) {
+        tab.remoteHome = home;
+        cur.remoteHome = home;
+      }
+      if (!tab.cwd && home) {
+        tab.cwd = home;
+        cur.cwd = home;
+      }
+      self._updateTransferMenu(tab);
+    };
+    var onClose = function () { self._closeTransfer(tab); };
+    if (activeTarget.nested) {
+      if (!activeTarget.jump || !activeTarget.jump.sessionId) {
+        tab.transferPaneEl.classList.add('hidden');
+        tab.termBodyEl.classList.remove('with-transfer');
+        UI.toast('原 SSH 会话已断开，无法转发到 ' + activeTarget.name, 'error');
+        return;
+      }
+      var onSessionReady = async function (sessionId) {
+        if (tab.disposed || tab.sshStack.indexOf(activeTarget) < 0) return;
+        await self._adoptControl(tab, activeTarget, sessionId, openedGen);
+        if (tab.disposed) return;
+        // 控制会话建立后立即探测当前主机上是否还有更深一层 ssh（支持 A → B → C）
+        await self._runProbeChain(tab);
+        if (tab.disposed) return;
+        var nowTarget = self._currentTarget(tab);
+        if (nowTarget.key !== openedKey) {
+          if (tab._sftp && tab._sftp.targetKey === openedKey) self._closeTransfer(tab);
+          self._openSftpAt(tab, '');
+        }
+      };
+      var seedSessionId = activeTarget.controlState === 'ready' ? (activeTarget.controlSessionId || '') : '';
+      tab._sftp = this.app.sftpTabs.createEmbedded(
+        activeTarget.connection, seedSessionId, remoteTarget, tab.transferPaneEl, onClose,
+        {
+          connectionId: activeTarget.connectionId || '',
+          jump: Object.assign({}, activeTarget.jump),
+          targetKey: openedKey,
+          onHome: onHome,
+          onSessionReady: onSessionReady
+        }
+      );
+    } else {
+      tab._sftp = this.app.sftpTabs.createEmbedded(
+        tab.connection, tab.sessionId, remoteTarget, tab.transferPaneEl, onClose,
+        {
+          connectionId: tab.connection.id,
+          targetKey: openedKey,
+          onHome: onHome
+        }
+      );
+    }
+    this._updateTransferMenu(tab);
+    this.fitTab(tab);
+  };
+
+  TerminalTabs.prototype.openEmbeddedTransfer = function (tab, remotePath) {
+    this._openSftpAt(tab, remotePath || tab.cwd || tab.remoteHome || '');
+  };
+
+  TerminalTabs.prototype._closeTransfer = function (tab) {
+    if (tab._sftp) {
+      try { this.app.sftpTabs.close(tab._sftp); } catch (e) {}
+      tab._sftp = null;
+    }
+    if (tab.transferPaneEl) {
+      tab.transferPaneEl.classList.add('hidden');
+      tab.transferPaneEl.innerHTML = '';
+    }
+    if (tab.termBodyEl) tab.termBodyEl.classList.remove('with-transfer');
+    this._updateTransferMenu(tab);
+    this.fitTab(tab);
+  };
+
+  TerminalTabs.prototype._loadRemoteHome = function (tab) {
+    var self = this;
+    var sid = tab.sessionId;
+    if (!sid) return Promise.resolve();
+    return window.hterm.invoke('sftp:home', { sessionId: sid }).then(function (res) {
+      if (tab.disposed || tab.sessionId !== sid || !res.ok || !res.data) return;
+      tab.remoteHome = res.data;
+      if (!tab.cwd) tab.cwd = res.data;
+      var cur = self._currentTarget(tab);
+      if (cur && !cur.nested) {
+        cur.remoteHome = res.data;
+        if (!cur.cwd) cur.cwd = res.data;
+      }
+      self._updateTransferMenu(tab);
+    }).catch(function () {});
+  };
+
+  TerminalTabs.prototype._trackInput = function (tab, data) {
+    if (typeof data !== 'string' || !data) return;
+    for (var i = 0; i < data.length; i++) {
+      var ch = data.charAt(i);
+      var code = ch.charCodeAt(0);
+      if (ch === '\r' || ch === '\n') {
+        var line = tab._lineBuf || '';
+        tab._lineBuf = '';
+        if (line) this._handleCommandLine(tab, line);
+      } else if (code === 127 || code === 8) {
+        tab._lineBuf = (tab._lineBuf || '').slice(0, -1);
+      } else if (code === 4) {
+        // 空行 Ctrl+D 可能退出远程 shell；SSH 层次留到触发文件传输时再探测
+      } else if (code === 3 || code === 21) {
+        tab._lineBuf = '';
+      } else if (code === 27) {
+        // 跳过方向键等 ANSI 转义序列，避免污染命令行缓冲
+        if (i + 1 < data.length && data.charAt(i + 1) === '[') {
+          i += 2;
+          while (i < data.length && !/[A-Za-z~]/.test(data.charAt(i))) i++;
+        }
+      } else if (code >= 32) {
+        tab._lineBuf = (tab._lineBuf || '') + ch;
+        if (tab._lineBuf.length > 4096) tab._lineBuf = tab._lineBuf.slice(-4096);
+      }
+    }
+  };
+
+  TerminalTabs.prototype._handleCommandLine = function (tab, line) {
+    // 仅保留终端当前目录的本地跟踪；SSH 层次完全由远程进程状态自动识别
+    var parsed = parseCdLine(line);
+    if (!parsed) return;
+    if (parsed.cmd === 'pushd' && !parsed.arg) return;
+    var arg = parsed.arg;
+    var base = tab.cwd || tab.remoteHome || '';
+    var next = '';
+    if (!arg) {
+      next = tab.remoteHome || '';
+    } else if (arg === '-') {
+      next = tab.prevCwd || '';
+    } else if (arg === '~') {
+      next = tab.remoteHome || '';
+    } else if (arg.indexOf('~/') === 0) {
+      if (tab.remoteHome) next = normalizePosix(tab.remoteHome + '/' + arg.slice(2));
+    } else if (arg.charAt(0) === '/') {
+      next = normalizePosix(arg);
+    } else if (base && base.charAt(0) === '/') {
+      next = normalizePosix(base + '/' + arg);
+    }
+    if (next && next.charAt(0) === '/') this._setCwd(tab, next);
+  };
+
+  TerminalTabs.prototype.applyTheme = function () {
+    var name = (this.app && this.app.theme === 'light') ? 'light' : 'dark';
+    this.tabs.forEach(function (tab) {
+      if (!tab || tab.disposed || !tab.term) return;
+      try { tab.term.options.theme = terminalTheme(name); } catch (e) {}
+    });
+  };
+
+  TerminalTabs.prototype._createTerminal = function (tab) {
+    var self = this;
+    var term = new window.Terminal({
+      fontFamily: "'JetBrains Mono', 'Cascadia Mono', 'DejaVu Sans Mono', 'Noto Sans Mono CJK SC', 'Microsoft YaHei Mono', Consolas, monospace",
+      fontSize: 14,
+      lineHeight: 1.18,
+      cursorBlink: true,
+      cursorStyle: 'bar',
+      scrollback: 6000,
+      allowTransparency: false,
+      theme: terminalTheme(self.app && self.app.theme),
+      overviewRulerWidth: 0,
+      smoothScrollDuration: 0
+    });
+    var fit = new window.FitAddon.FitAddon();
+    term.loadAddon(fit);
+    term.open(tab.termHost);
+    tab.term = term;
+    tab.fit = fit;
+    if (term.parser && typeof term.parser.registerOscHandler === 'function') {
+      try {
+        term.parser.registerOscHandler(7, function (data) {
+          var p = parseOsc7(data);
+          if (p && !tab.disposed) self._setCwd(tab, normalizePosix(p));
+          return true;
+        });
+      } catch (e) {}
+    }
+
+    term.attachCustomKeyEventHandler(function (e) {
+      if (e.type !== 'keydown') return true;
+      var ctrl = e.ctrlKey && !e.altKey && !e.metaKey;
+      if (ctrl && e.shiftKey && e.code === 'KeyC') {
+        e.preventDefault();
+        self._copySelection(tab, false);
+        return false;
+      }
+      if (ctrl && e.shiftKey && e.code === 'KeyV') {
+        e.preventDefault();
+        self._paste(tab);
+        return false;
+      }
+      if (ctrl && !e.shiftKey && e.code === 'Insert') {
+        e.preventDefault();
+        self._copySelection(tab, false);
+        return false;
+      }
+      if (e.shiftKey && !e.ctrlKey && e.code === 'Insert') {
+        e.preventDefault();
+        self._paste(tab);
+        return false;
+      }
+      return true;
+    });
+    term.onData(function (data) {
+      if (!tab.termId || tab.disposed) return;
+      self._trackInput(tab, data);
+      // 输入走 fire-and-forget 通道，避免每按一个键都等待 IPC 返回
+      if (typeof window.hterm.writeTerm === 'function') {
+        window.hterm.writeTerm(tab.termId, data);
+      } else {
+        window.hterm.invoke('term:write', { termId: tab.termId, data: data }).catch(function () {});
+      }
+    });
+    term.onResize(function (size) {
+      if (!tab.termId || tab.disposed) return;
+      window.hterm.invoke('term:resize', {
+        termId: tab.termId, cols: size.cols, rows: size.rows,
+        width: tab.termHost.clientWidth || 0, height: tab.termHost.clientHeight || 0
+      }).catch(function () {});
+    });
+    tab.termHost.addEventListener('contextmenu', function (e) {
+      e.preventDefault();
+      if (tab.term.hasSelection()) self._copySelection(tab, true);
+      else self._paste(tab);
+    });
+  };
+
+  TerminalTabs.prototype._copySelection = function (tab, clear) {
+    var sel = tab.term.getSelection();
+    if (!sel) return;
+    window.hterm.invoke('clipboard:write', { text: sel }).catch(function () {});
+    if (clear) tab.term.clearSelection();
+  };
+
+  TerminalTabs.prototype._paste = function (tab) {
+    window.hterm.invoke('clipboard:read', {}).then(function (res) {
+      if (res.ok && typeof res.data === 'string' && res.data.length > 0) tab.term.paste(res.data);
+    }).catch(function () {});
+  };
+
+  TerminalTabs.prototype._showOverlay = function (tab, opts) {
+    var overlay = tab.overlay;
+    overlay.innerHTML = '';
+    var card = UI.el('div', { className: 'overlay-card' });
+    if (opts.spinner) card.appendChild(UI.el('div', { className: 'spinner' }));
+    card.appendChild(UI.el('div', { className: 'overlay-title', text: opts.title || '' }));
+    if (opts.detail) card.appendChild(UI.el('div', { className: 'overlay-detail', text: opts.detail }));
+    if (opts.buttons && opts.buttons.length) {
+      var row = UI.el('div', { className: 'overlay-actions' });
+      opts.buttons.forEach(function (b) {
+        row.appendChild(UI.el('button', { className: 'btn ' + (b.primary ? 'btn-primary' : '') + ' btn-sm', type: 'button', text: b.label, onclick: b.onClick }));
+      });
+      card.appendChild(row);
+    }
+    overlay.appendChild(card);
+    overlay.classList.remove('hidden');
+  };
+
+  TerminalTabs.prototype._hideOverlay = function (tab) {
+    tab.overlay.classList.add('hidden');
+  };
+
+  TerminalTabs.prototype._setStatus = function (tab, status) {
+    tab.status = status;
+    this.app.refreshTabStatus(tab);
+    this._updateTransferMenu(tab);
+  };
+
+  TerminalTabs.prototype._attemptOpen = async function (tab, initialSecret) {
+    if (tab.disposed || tab.connecting) return;
+    tab.connecting = true;
+    this._setStatus(tab, 'connecting');
+    this._showOverlay(tab, { spinner: true, title: '正在连接…', detail: tab.connection.username + '@' + tab.connection.host + ':' + tab.connection.port });
+    var secret = initialSecret ? Object.assign({}, initialSecret) : null;
+    var self = this;
+    try {
+      for (var attempt = 0; attempt < 5; attempt++) {
+        if (tab.disposed) return;
+        this.fitTab(tab);
+        var cols = (tab.term && tab.term.cols) || 80;
+        var rows = (tab.term && tab.term.rows) || 24;
+        var res;
+        try {
+          res = await window.hterm.invoke('term:open', {
+            connectionId: tab.connection.id, cols: cols, rows: rows, secret: secret
+          });
+        } catch (e) {
+          if (tab.disposed) return;
+          var patch = await this.app.handleConnectFailure(e, tab.connection);
+          if (tab.disposed) return;
+          if (!patch) {
+            this._fail(tab, e);
+            return;
+          }
+          if (patch.retry) continue;
+          if (patch.secret) {
+            secret = Object.assign({}, secret || {}, patch.secret);
+            continue;
+          }
+          this._fail(tab, e);
+          return;
+        }
+        if (!res.ok) {
+          var err = res.error || { code: 'UNKNOWN', message: '连接失败', details: {} };
+          if (tab.disposed) return;
+          var patch2 = await this.app.handleConnectFailure(err, tab.connection);
+          if (tab.disposed) return;
+          if (!patch2) { this._fail(tab, err); return; }
+          if (patch2.retry) continue;
+          if (patch2.secret) { secret = Object.assign({}, secret || {}, patch2.secret); continue; }
+          this._fail(tab, err);
+          return;
+        }
+        var data = res.data;
+        if (tab.disposed) {
+          window.hterm.invoke('term:close', { termId: data.termId }).catch(function () {});
+          return;
+        }
+        tab.termId = data.termId;
+        tab.sessionId = data.sessionId;
+        this._hideOverlay(tab);
+        this._setStatus(tab, 'connected');
+        this.fitTab(tab);
+        var homeP = this._loadRemoteHome(tab);
+        if (tab.pendingTransfer) {
+          var pending = tab.pendingTransfer;
+          tab.pendingTransfer = null;
+          if (pending.remotePath) {
+            this._openSftpAt(tab, pending.remotePath);
+          } else {
+            var selfHome = this;
+            homeP.then(function () {
+              if (tab.disposed || tab.status !== 'connected' || !tab.sessionId) return;
+              selfHome._openSftpAt(tab, tab.remoteHome || '');
+            });
+          }
+        }
+        try { tab.term.focus(); } catch (e) {}
+        return;
+      }
+      this._fail(tab, { message: '认证重试次数过多，已停止连接' });
+    } finally {
+      tab.connecting = false;
+    }
+  };
+
+  TerminalTabs.prototype._fail = function (tab, err) {
+    var self = this;
+    tab.termId = null;
+    this._setStatus(tab, 'error');
+    var msg = (err && err.message) ? err.message : '连接失败';
+    if (err && err.code === 'HOST_KEY_UNKNOWN' || err && err.code === 'HOST_KEY_CHANGED' || err && err.code === 'HOST_KEY_REVOKED') {
+      msg = '主机密钥尚未被信任，连接已取消';
+    }
+    this._showOverlay(tab, {
+      title: '连接失败', detail: msg,
+      buttons: [
+        { label: '重试', primary: true, onClick: function () { self.reconnect(tab); } },
+        { label: '关闭标签', onClick: function () { self.close(tab); } }
+      ]
+    });
+  };
+
+  TerminalTabs.prototype.reconnect = function (tab) {
+    if (tab.disposed || tab.connecting) return;
+    this._closeTransfer(tab);
+    tab.pendingTransfer = null;
+    if (tab.termId) {
+      window.hterm.invoke('term:close', { termId: tab.termId }).catch(function () {});
+      tab.termId = null;
+    }
+    tab.sessionId = '';
+    tab.term.reset();
+    this._resetTargetState(tab);
+    this._attemptOpen(tab, null);
+  };
+
+  TerminalTabs.prototype.close = function (tab) {
+    if (tab.disposed) return;
+    this._closeTransfer(tab);
+    tab.disposed = true;
+    this._resetTargetState(tab);
+    this.tabs.delete(tab.id);
+    if (tab.termId) {
+      window.hterm.invoke('term:close', { termId: tab.termId }).catch(function () {});
+      tab.termId = null;
+    }
+    try { if (tab.term) tab.term.dispose(); } catch (e) {}
+    if (tab.viewEl && tab.viewEl.parentNode) tab.viewEl.parentNode.removeChild(tab.viewEl);
+    this.app.removeTab(tab);
+  };
+
+  TerminalTabs.prototype.findBySession = function (sessionId) {
+    var found = null;
+    this.tabs.forEach(function (t) { if (!found && t.sessionId === sessionId) found = t; });
+    return found;
+  };
+
+  TerminalTabs.prototype.findByTermId = function (termId) {
+    var found = null;
+    this.tabs.forEach(function (t) { if (t.termId === termId) found = t; });
+    return found;
+  };
+
+  TerminalTabs.prototype.handleData = function (payload) {
+    var tab = this.findByTermId(payload.termId);
+    if (!tab || tab.disposed || !tab.term) return;
+    tab.term.write(payload.data);
+  };
+
+  TerminalTabs.prototype.handleExit = function (payload) {
+    var tab = this.findByTermId(payload.termId);
+    if (!tab || tab.disposed) return;
+    tab.termId = null;
+    tab.sessionId = '';
+    this._closeTransfer(tab);
+    this._setStatus(tab, 'closed');
+    this._resetTargetState(tab);
+    var msg = payload.message || '';
+    var codeInfo = '';
+    if (payload.code !== null && payload.code !== undefined) codeInfo = '退出码 ' + payload.code;
+    else if (payload.signal) codeInfo = '信号 ' + payload.signal;
+    var detail = [msg, codeInfo].filter(Boolean).join(' · ') || '远程会话已结束';
+    var self = this;
+    this._showOverlay(tab, {
+      title: '会话已结束', detail: detail,
+      buttons: [
+        { label: '重新连接', primary: true, onClick: function () { self.reconnect(tab); } },
+        { label: '关闭标签', onClick: function () { self.close(tab); } }
+      ]
+    });
+  };
+
+  TerminalTabs.prototype.handleSessionStatus = function (sessionId, state) {
+    var self = this;
+    this.tabs.forEach(function (tab) {
+      if (tab.sessionId === sessionId && state === 'closed' && tab.termId) {
+        // 通道 close 事件会随后触发 term:exit；若未触发，兜底结束会话
+        tab.sessionId = '';
+        self._setStatus(tab, 'closed');
+        self._resetTargetState(tab);
+      }
+    });
+  };
+
+  TerminalTabs.prototype.onBanner = function (sessionId, message) {
+    var self = this;
+    this.tabs.forEach(function (tab) {
+      if (tab.sessionId === sessionId && tab.term && message) {
+        tab.term.write('\r\n\x1b[36m' + String(message).replace(/\r?\n/g, '\r\n') + '\x1b[0m\r\n');
+      }
+    });
+  };
+
+  TerminalTabs.prototype.fitTab = function (tab) {
+    if (!tab || tab.disposed || !tab.fit || !tab.term) return;
+    if (tab.viewEl && tab.viewEl.classList.contains('hidden')) return;
+    var self = this;
+    requestAnimationFrame(function () {
+      if (tab.disposed) return;
+      try { tab.fit.fit(); } catch (e) {}
+      if (tab.termId) {
+        try {
+          window.hterm.invoke('term:resize', {
+            termId: tab.termId, cols: tab.term.cols, rows: tab.term.rows,
+            width: tab.termHost.clientWidth || 0, height: tab.termHost.clientHeight || 0
+          }).catch(function () {});
+        } catch (e) {}
+      }
+    });
+  };
+
+  TerminalTabs.prototype.fitActive = function (activeTabId) {
+    var tab = this.tabs.get(activeTabId);
+    if (tab) this.fitTab(tab);
+  };
+
+  TerminalTabs.prototype.disposeAll = function () {
+    var self = this;
+    this.tabs.forEach(function (tab) {
+      tab.disposed = true;
+      self._resetTargetState(tab);
+      if (tab._sftp) {
+        try { self.app.sftpTabs.close(tab._sftp); } catch (e) {}
+        tab._sftp = null;
+      }
+      if (tab.termId) {
+        try { window.hterm.invoke('term:close', { termId: tab.termId }).catch(function () {}); } catch (e) {}
+        tab.termId = null;
+      }
+      try { if (tab.term) tab.term.dispose(); } catch (e) {}
+      if (tab.viewEl && tab.viewEl.parentNode) tab.viewEl.parentNode.removeChild(tab.viewEl);
+    });
+    this.tabs.clear();
+  };
+
+  window.TerminalTabs = TerminalTabs;
+})();

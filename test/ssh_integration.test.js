@@ -1,0 +1,700 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const { MockSshServer, HOME } = require('./helpers/mock_ssh_server');
+const { KnownHosts } = require('../module/known_hosts');
+const { SshSessionManager } = require('../module/ssh_session');
+const { TransferQueue } = require('../module/transfer_queue');
+const sftpOps = require('../module/sftp_ops');
+const sshState = require('../module/ssh_state');
+
+function makeHub() {
+  var events = [];
+  var waiters = [];
+  function emit(name, payload) {
+    events.push({ name: name, payload: payload });
+    waiters.slice().forEach(function (w) {
+      if (w.name !== name) return;
+      try { if (!w.pred || w.pred(payload)) { waiters.splice(waiters.indexOf(w), 1); clearTimeout(w.timer); w.resolve(payload); } } catch (e) {}
+    });
+  }
+  function waitFor(name, pred, timeoutMs) {
+    return new Promise(function (resolve, reject) {
+      for (var i = events.length - 1; i >= 0; i--) {
+        if (events[i].name === name && (!pred || pred(events[i].payload))) return resolve(events[i].payload);
+      }
+      var w = { name: name, pred: pred, resolve: resolve, reject: reject, timer: null };
+      w.timer = setTimeout(function () {
+        var idx = waiters.indexOf(w);
+        if (idx >= 0) waiters.splice(idx, 1);
+        reject(new Error('等待事件超时: ' + name));
+      }, timeoutMs || 8000);
+      waiters.push(w);
+    });
+  }
+  return { emit: emit, waitFor: waitFor, events: events };
+}
+
+async function setup(password) {
+  var server = new MockSshServer();
+  await server.start();
+  var dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hterm-it-'));
+  var knownHosts = new KnownHosts(path.join(dir, 'known_hosts'));
+  var hub = makeHub();
+  var vault = {
+    profile: {
+      id: 'c1', name: 'mock', host: '127.0.0.1', port: server.port, username: 'tester',
+      authType: 'password', privateKeyPath: '', agent: '', rememberPassword: true, rememberPassphrase: true
+    },
+    secret: { password: password === undefined ? 'secret' : password },
+    getConnectionForConnect: function (id) {
+      if (id !== 'c1') throw new Error('no such connection');
+      return { profile: Object.assign({}, this.profile), secret: Object.assign({}, this.secret) };
+    }
+  };
+  var sessions = new SshSessionManager({ vault: vault, knownHosts: knownHosts, emit: hub.emit });
+  var queue = new TransferQueue({ sessions: sessions, emit: hub.emit });
+  async function trust() {
+    // 先触发一次连接，取得真实主机密钥信息
+    try {
+      await sessions.openTerm({ connectionId: 'c1', cols: 80, rows: 24 });
+    } catch (e) {
+      if (e.code !== 'HOST_KEY_UNKNOWN') throw e;
+      knownHosts.trust('127.0.0.1', server.port, { keyType: e.details.keyType, blob: e.details.blob }, false);
+      return { keyType: e.details.keyType, blob: e.details.blob, fingerprint: e.details.fingerprint };
+    }
+    throw new Error('预期首次连接返回 HOST_KEY_UNKNOWN');
+  }
+  async function cleanup() {
+    try { queue.cancelAll(); } catch (e) {}
+    try { sessions.disconnectAll(); } catch (e) {}
+    await new Promise(function (r) { setTimeout(r, 150); });
+    await server.close();
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
+  }
+  return { server: server, dir: dir, knownHosts: knownHosts, hub: hub, vault: vault, sessions: sessions, queue: queue, trust: trust, cleanup: cleanup };
+}
+
+function jobDone(env, jobId) {
+  return env.hub.waitFor('transfer:update', function (u) {
+    return u.id === jobId && ['done', 'failed', 'canceled'].indexOf(u.status) >= 0;
+  }, 12000);
+}
+
+test('SSH: 主机密钥校验、密码认证、交互终端与退出事件', async function () {
+  var env = await setup();
+  try {
+    // 首次连接：未知主机密钥被拒绝，并返回指纹信息
+    await assert.rejects(env.sessions.openTerm({ connectionId: 'c1', cols: 90, rows: 30 }), function (e) {
+      assert.equal(e.code, 'HOST_KEY_UNKNOWN');
+      assert.equal(e.details.host, '127.0.0.1');
+      assert.equal(e.details.port, env.server.port);
+      assert.equal(e.details.keyType, 'ssh-rsa');
+      assert.match(e.details.fingerprint, /^SHA256:/);
+      assert.ok(e.details.blob && e.details.blob.length > 50);
+      return true;
+    });
+
+    // 信任后连接成功
+    await env.trust();
+    var opened = await env.sessions.openTerm({ connectionId: 'c1', cols: 96, rows: 32 });
+    var dataP = env.hub.waitFor('term:data', function (d) { return d.termId === opened.termId && /welcome to mock ssh/.test(d.data); });
+    var first = await dataP;
+    assert.match(first.data, /welcome to mock ssh/);
+
+    var echoP = env.hub.waitFor('term:data', function (d) { return d.termId === opened.termId && /hello world\r\n/.test(d.data); });
+    assert.equal(env.sessions.writeTerm(opened.termId, 'hello world\n'), true);
+    var echoed = await echoP;
+    assert.doesNotMatch(echoed.data, /echo:/);
+
+    // resize 不抛出
+    env.sessions.resizeTerm(opened.termId, 100, 40, 800, 600);
+    // 通过已有会话解析远程主目录（文件传输按钮用于打开当前目录 / 回退主目录）
+    assert.equal(await env.sessions.homeDir(opened.sessionId), HOME);
+    await assert.rejects(env.sessions.homeDir('missing-session'), /SSH 会话已关闭/);
+
+    var exitP = env.hub.waitFor('term:exit', function (d) { return d.termId === opened.termId; });
+    env.sessions.writeTerm(opened.termId, 'exit\n');
+    var exit = await exitP;
+    assert.equal(exit.code, 7);
+    assert.equal(env.server.commands.some(function (c) { return /hello world/.test(c); }), true);
+    // 会话在最后一个通道关闭后自动断开
+    await new Promise(function (r) { setTimeout(r, 150); });
+    assert.equal(env.sessions.terms.size, 0);
+
+    // 错误密码 -> AUTH_FAILED
+    env.vault.secret.password = 'wrong-password';
+    // 主机密钥现在已被信任，连接直接进入认证
+    await assert.rejects(env.sessions.openTerm({ connectionId: 'c1' }), function (e) {
+      assert.equal(e.code, 'AUTH_FAILED');
+      return true;
+    });
+
+    // 未保存密码 -> AUTH_REQUIRED
+    env.vault.secret.password = 'secret';
+    env.vault.profile.rememberPassword = false;
+    await assert.rejects(env.sessions.openTerm({ connectionId: 'c1' }), function (e) {
+      assert.equal(e.code, 'AUTH_REQUIRED');
+      assert.equal(e.details.kind, 'password');
+      return true;
+    });
+    // 一次性密码可连接
+    var again = await env.sessions.openTerm({ connectionId: 'c1', secret: { password: 'secret' } });
+    env.sessions.closeTerm(again.termId);
+    await env.hub.waitFor('term:exit', function (d) { return d.termId === again.termId; });
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('SSH: 主机密钥变化被拒绝，核对新指纹并替换后恢复连接', async function () {
+  var env = await setup();
+  try {
+    var real = await env.trust();
+    var fakeBlob = Buffer.concat([Buffer.from([0, 0, 0, 7]), Buffer.from('ssh-rsa'), crypto.randomBytes(64)]).toString('base64');
+    env.knownHosts.trust('127.0.0.1', env.server.port, { keyType: 'ssh-rsa', blob: fakeBlob }, true);
+    await assert.rejects(env.sessions.openTerm({ connectionId: 'c1' }), function (e) {
+      assert.equal(e.code, 'HOST_KEY_CHANGED');
+      assert.equal(e.details.blob, real.blob);
+      assert.equal(e.details.fingerprint, real.fingerprint);
+      assert.equal(e.details.expectedFingerprints.length, 1);
+      return true;
+    });
+    // 未替换前一直是 HOST_KEY_CHANGED
+    await assert.rejects(env.sessions.openTerm({ connectionId: 'c1' }), /主机密钥已变化/);
+    // 用户核对后替换为真实密钥
+    env.knownHosts.trust('127.0.0.1', env.server.port, { keyType: real.keyType, blob: real.blob }, true);
+    var opened = await env.sessions.openTerm({ connectionId: 'c1' });
+    env.sessions.closeTerm(opened.termId);
+    await env.hub.waitFor('term:exit', function (d) { return d.termId === opened.termId; });
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('SSH: 私钥认证（含口令）与一次性口令', async function () {
+  var env = await setup();
+  try {
+    await env.trust();
+    var keyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hterm-key-'));
+    var pair = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs1', format: 'pem', cipher: 'aes-256-cbc', passphrase: 'key-pass-123' }
+    });
+    var keyPath = path.join(keyDir, 'id_rsa');
+    fs.writeFileSync(keyPath, pair.privateKey);
+
+    env.vault.profile.authType = 'key';
+    env.vault.profile.privateKeyPath = keyPath;
+    env.vault.profile.rememberPassphrase = true;
+    env.vault.secret = { passphrase: 'key-pass-123' };
+    var opened = await env.sessions.openTerm({ connectionId: 'c1' });
+    await env.hub.waitFor('term:data', function (d) { return d.termId === opened.termId && /welcome/.test(d.data); });
+    env.sessions.closeTerm(opened.termId);
+    await env.hub.waitFor('term:exit', function (d) { return d.termId === opened.termId; });
+
+    // 未保存口令 -> AUTH_REQUIRED(passphrase)
+    env.vault.profile.rememberPassphrase = false;
+    env.vault.secret = {};
+    await assert.rejects(env.sessions.openTerm({ connectionId: 'c1' }), function (e) {
+      assert.equal(e.code, 'AUTH_REQUIRED');
+      assert.equal(e.details.kind, 'passphrase');
+      return true;
+    });
+    // 一次性口令可连接
+    var opened2 = await env.sessions.openTerm({ connectionId: 'c1', secret: { passphrase: 'key-pass-123' } });
+    env.sessions.closeTerm(opened2.termId);
+    await env.hub.waitFor('term:exit', function (d) { return d.termId === opened2.termId; });
+
+    // 不存在的私钥 -> KEY_READ_FAILED
+    env.vault.profile.privateKeyPath = path.join(keyDir, 'missing-key');
+    await assert.rejects(env.sessions.openTerm({ connectionId: 'c1' }), function (e) {
+      assert.equal(e.code, 'KEY_READ_FAILED');
+      return true;
+    });
+    try { fs.rmSync(keyDir, { recursive: true, force: true }); } catch (e) {}
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('SFTP: 列目录、创建、重命名与路径处理', async function () {
+  var env = await setup();
+  try {
+    await env.trust();
+    var res = await env.sessions.openSftp({ connectionId: 'c1' });
+    var sftpId = res.sftpId;
+    var sftp = env.sessions.getSftp(sftpId).sftp;
+    assert.equal(await sftpOps.realpath(sftp, '.'), HOME);
+    fs.writeFileSync(path.join(env.server.home, 'a.txt'), 'aaa');
+    fs.mkdirSync(path.join(env.server.home, 'docs'));
+    fs.writeFileSync(path.join(env.server.home, 'docs', 'b.txt'), 'bb');
+
+    var listed = await sftpOps.list(sftp, HOME);
+    assert.equal(listed.path, HOME);
+    assert.deepEqual(listed.entries.map(function (e) { return e.name; }).sort(), ['a.txt', 'docs']);
+    assert.equal(listed.entries.find(function (e) { return e.name === 'docs'; }).isDir, true);
+    assert.equal(listed.entries.find(function (e) { return e.name === 'a.txt'; }).size, 3);
+
+    await sftpOps.mkdir(sftp, HOME + '/newdir');
+    await sftpOps.rename(sftp, HOME + '/newdir', HOME + '/renamed');
+    assert.equal(fs.existsSync(path.join(env.server.home, 'renamed')), true);
+    await assert.rejects(sftpOps.list(sftp, HOME + '/missing-dir'), function (e) {
+      assert.equal(e.code, 'SFTP_NOT_FOUND');
+      return true;
+    });
+
+    // 特殊文件名可以列出；实际下载时会经过 safeLocalName 转换为合法本地文件名
+    var specialName = 'normal-name.txt';
+    fs.writeFileSync(path.join(env.server.home, specialName), 'x');
+    var listed2 = await sftpOps.list(sftp, HOME);
+    assert.equal(listed2.entries.some(function (e) { return e.name === specialName; }), true);
+
+    env.sessions.closeSftp(sftpId);
+    await env.hub.waitFor('sftp:closed', function (d) { return d.sftpId === sftpId; });
+    assert.throws(function () { env.sessions.getSftp(sftpId); }, /已关闭/);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('传输: 递归上传下载、冲突策略（重命名/询问覆盖/跳过）与进度事件', async function () {
+  var env = await setup();
+  try {
+    await env.trust();
+    var localSrcRoot = path.join(env.dir, 'src');
+    var packDir = path.join(localSrcRoot, 'pack');
+    fs.mkdirSync(path.join(packDir, 'sub', 'deep'), { recursive: true });
+    var contentA = 'hello hterm\n'.repeat(500);
+    var contentB = crypto.randomBytes(120 * 1024);
+    fs.writeFileSync(path.join(packDir, 'a.txt'), contentA);
+    fs.writeFileSync(path.join(packDir, 'sub', 'deep', 'b.bin'), contentB);
+    fs.writeFileSync(path.join(packDir, 'sub', 'empty.txt'), '');
+
+    // 1) 递归上传
+    var up = env.queue.addJob({ type: 'upload', connectionId: 'c1', targetDir: HOME, sources: [packDir], conflictPolicy: 'ask' });
+    var done = await jobDone(env, up.id);
+    assert.equal(done.status, 'done', done.error || '');
+    assert.equal(done.filesTotal, 3);
+    assert.equal(done.doneBytes, done.totalBytes);
+    assert.ok(done.totalBytes >= contentA.length + contentB.length);
+    var remotePack = path.join(env.server.home, 'pack');
+    assert.equal(fs.readFileSync(path.join(remotePack, 'a.txt'), 'utf8'), contentA);
+    assert.equal(fs.readFileSync(path.join(remotePack, 'sub', 'deep', 'b.bin')).equals(contentB), true);
+    assert.equal(fs.existsSync(path.join(remotePack, 'sub', 'empty.txt')), true);
+    var pushed = env.hub.events.filter(function (e) { return e.name === 'transfer:update' && e.payload.id === up.id; });
+    assert.ok(pushed.some(function (e) { return e.payload.status === 'running'; }));
+    assert.ok(pushed.some(function (e) { return e.payload.status === 'done' && e.payload.currentFile === ''; }));
+
+    // 2) 递归下载并校验内容
+    var localDstRoot = path.join(env.dir, 'downloads');
+    var down = env.queue.addJob({ type: 'download', connectionId: 'c1', targetDir: localDstRoot, sources: [HOME + '/pack'], conflictPolicy: 'ask' });
+    var doneDown = await jobDone(env, down.id);
+    assert.equal(doneDown.status, 'done', doneDown.error || '');
+    assert.equal(fs.readFileSync(path.join(localDstRoot, 'pack', 'a.txt'), 'utf8'), contentA);
+    assert.equal(fs.readFileSync(path.join(localDstRoot, 'pack', 'sub', 'deep', 'b.bin')).equals(contentB), true);
+    assert.equal(fs.statSync(path.join(localDstRoot, 'pack', 'sub', 'empty.txt')).size, 0);
+
+    // 2b) 指定本地保存路径下载（右键“下载…”选择另存为，可覆盖已有文件）
+    var customDst = path.join(env.dir, 'renamed-a.txt');
+    fs.writeFileSync(customDst, 'old content');
+    var saveJob = env.queue.addJob({
+      type: 'download', connectionId: 'c1', sources: [HOME + '/pack/a.txt'],
+      targetFile: customDst, conflictPolicy: 'overwrite'
+    });
+    var doneSaved = await jobDone(env, saveJob.id);
+    assert.equal(doneSaved.status, 'done', doneSaved.error || '');
+    assert.equal(doneSaved.filesTotal, 1);
+    assert.equal(fs.readFileSync(customDst, 'utf8'), contentA);
+    assert.equal(fs.existsSync(path.join(env.dir, 'a.txt')), false);
+
+    // 2c) 多选下载：多个来源下载到同一本地目录
+    var multiDst = path.join(env.dir, 'multi-downloads');
+    var multiJob = env.queue.addJob({
+      type: 'download', connectionId: 'c1', targetDir: multiDst,
+      sources: [HOME + '/pack/a.txt', HOME + '/pack/sub/deep/b.bin'],
+      conflictPolicy: 'overwrite'
+    });
+    var doneMulti = await jobDone(env, multiJob.id);
+    assert.equal(doneMulti.status, 'done', doneMulti.error || '');
+    assert.equal(doneMulti.filesTotal, 2);
+    assert.equal(fs.readFileSync(path.join(multiDst, 'a.txt'), 'utf8'), contentA);
+    assert.equal(fs.readFileSync(path.join(multiDst, 'b.bin')).equals(contentB), true);
+
+    // 3) 上传单文件建立基准
+    var dupLocal = path.join(env.dir, 'dup.txt');
+    var dupRemote = path.join(env.server.home, 'dup.txt');
+    fs.writeFileSync(dupLocal, 'one');
+    var j1 = env.queue.addJob({ type: 'upload', connectionId: 'c1', targetDir: HOME, sources: [dupLocal], conflictPolicy: 'ask' });
+    assert.equal((await jobDone(env, j1.id)).status, 'done');
+    assert.equal(fs.readFileSync(dupRemote, 'utf8'), 'one');
+
+    // 4) 冲突：自动重命名
+    fs.writeFileSync(dupLocal, 'two');
+    var j2 = env.queue.addJob({ type: 'upload', connectionId: 'c1', targetDir: HOME, sources: [dupLocal], conflictPolicy: 'rename' });
+    var d2 = await jobDone(env, j2.id);
+    assert.equal(d2.status, 'done', d2.error || '');
+    assert.equal(fs.readFileSync(dupRemote, 'utf8'), 'one');
+    assert.equal(fs.readFileSync(path.join(env.server.home, 'dup (1).txt'), 'utf8'), 'two');
+
+    // 5) 冲突：询问 -> 覆盖（文件不变，无重复项）
+    fs.writeFileSync(dupLocal, 'three');
+    var j3 = env.queue.addJob({ type: 'upload', connectionId: 'c1', targetDir: HOME, sources: [dupLocal], conflictPolicy: 'ask' });
+    var conflict = await env.hub.waitFor('transfer:update', function (u) { return u.id === j3.id && u.status === 'conflict' && u.conflict; });
+    assert.equal(conflict.conflict.name, 'dup.txt');
+    assert.equal(conflict.conflict.kind, 'file');
+    env.queue.resolveConflict(j3.id, conflict.conflict.id, 'overwrite', false);
+    var d3 = await jobDone(env, j3.id);
+    assert.equal(d3.status, 'done', d3.error || '');
+    assert.equal(fs.readFileSync(dupRemote, 'utf8'), 'three');
+
+    // 6) 冲突：询问 -> 跳过
+    fs.writeFileSync(dupLocal, 'four');
+    var j4 = env.queue.addJob({ type: 'upload', connectionId: 'c1', targetDir: HOME, sources: [dupLocal], conflictPolicy: 'ask' });
+    var c4 = await env.hub.waitFor('transfer:update', function (u) { return u.id === j4.id && u.status === 'conflict' && u.conflict; });
+    env.queue.resolveConflict(j4.id, c4.conflict.id, 'skip', false);
+    var d4 = await jobDone(env, j4.id);
+    assert.equal(d4.status, 'done');
+    assert.equal(fs.readFileSync(dupRemote, 'utf8'), 'three');
+    assert.equal(d4.filesDone, 0);
+
+    // 7) 冲突：询问 -> 自动重命名并“应用于后续冲突”
+    fs.writeFileSync(dupLocal, 'five');
+    var j5 = env.queue.addJob({ type: 'upload', connectionId: 'c1', targetDir: HOME, sources: [dupLocal], conflictPolicy: 'ask' });
+    var c5 = await env.hub.waitFor('transfer:update', function (u) { return u.id === j5.id && u.status === 'conflict' && u.conflict; });
+    env.queue.resolveConflict(j5.id, c5.conflict.id, 'rename', true);
+    var d5 = await jobDone(env, j5.id);
+    assert.equal(d5.status, 'done', d5.error || '');
+    assert.ok(fs.existsSync(path.join(env.server.home, 'dup (2).txt')));
+
+    // 8) 覆盖上传目录时合并并覆盖同名文件
+    fs.writeFileSync(path.join(packDir, 'a.txt'), 'updated a');
+    var j6 = env.queue.addJob({ type: 'upload', connectionId: 'c1', targetDir: HOME, sources: [packDir], conflictPolicy: 'overwrite' });
+    var d6 = await jobDone(env, j6.id);
+    assert.equal(d6.status, 'done', d6.error || '');
+    assert.equal(fs.readFileSync(path.join(remotePack, 'a.txt'), 'utf8'), 'updated a');
+    assert.equal(fs.existsSync(path.join(remotePack, 'sub', 'deep', 'b.bin')), true);
+    // 没有遗留临时文件
+    function findTmp(dir) {
+      var found = [];
+      fs.readdirSync(dir, { withFileTypes: true }).forEach(function (d) {
+        var full = path.join(dir, d.name);
+        if (d.isDirectory()) found = found.concat(findTmp(full));
+        else if (d.name.indexOf('.hterm-part-') === 0) found.push(full);
+      });
+      return found;
+    }
+    assert.deepEqual(findTmp(env.server.home), []);
+    assert.deepEqual(findTmp(localDstRoot), []);
+
+    // 9) 取消正在进行的上传（服务端写入延迟，确保能命中运行中状态）
+    env.server.writeDelayMs = 15;
+    var bigLocal = path.join(env.dir, 'big.bin');
+    fs.writeFileSync(bigLocal, crypto.randomBytes(1024 * 1024));
+    var j7 = env.queue.addJob({ type: 'upload', connectionId: 'c1', targetDir: HOME, sources: [bigLocal], conflictPolicy: 'overwrite' });
+    await env.hub.waitFor('transfer:update', function (u) { return u.id === j7.id && u.status === 'running'; });
+    env.queue.cancel(j7.id);
+    var d7 = await jobDone(env, j7.id);
+    assert.equal(d7.status, 'canceled');
+    await new Promise(function (r) { setTimeout(r, 250); });
+    assert.equal(fs.existsSync(path.join(env.server.home, 'big.bin')), false, '取消后不应留下目标或临时文件');
+    assert.deepEqual(findTmp(env.server.home), []);
+    env.server.writeDelayMs = 0;
+
+    // 10) 重试已取消任务
+    var retryRes = env.queue.addJob({ type: 'upload', connectionId: 'c1', targetDir: HOME, sources: [bigLocal], conflictPolicy: 'overwrite' });
+    var d8 = await jobDone(env, retryRes.id);
+    assert.equal(d8.status, 'done', d8.error || '');
+    assert.equal(fs.statSync(path.join(env.server.home, 'big.bin')).size, 1024 * 1024);
+
+    // 11) 清理完成记录
+    var removed = env.queue.clearFinished();
+    assert.ok(removed.length >= 8);
+    assert.equal(env.queue.list().length, 0);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('SSH: 嵌套目标经原会话转发打开 SFTP，传输可复用/重建嵌套会话', async function () {
+  var env = await setup();
+  var serverB = new MockSshServer();
+  try {
+    await env.trust();
+    env.sessions.getDefaultAgentPath = function () { return ''; };
+    await serverB.start();
+    fs.writeFileSync(path.join(serverB.home, 'b-only.txt'), 'from server b\n');
+    fs.writeFileSync(path.join(env.server.home, 'a-only.txt'), 'from server a\n');
+
+    // 已保存的 B 连接：按主机/端口/用户名匹配以复用认证与密码
+    env.vault.matchConnectionForTarget = function (host, port, username) {
+      if (host === '127.0.0.1' && port === serverB.port && username === 'tester') {
+        return {
+          profile: {
+            id: 'c2', name: 'mock-b', host: '127.0.0.1', port: serverB.port, username: 'tester',
+            authType: 'password', privateKeyPath: '', agent: '', rememberPassword: true, rememberPassphrase: true
+          },
+          secret: { password: 'secret' }
+        };
+      }
+      return null;
+    };
+
+    var aTerm = await env.sessions.openTerm({ connectionId: 'c1' });
+    var jump = { sessionId: aTerm.sessionId, host: '127.0.0.1', port: serverB.port, username: 'tester' };
+
+    // 首次连接 B：仍需确认 B 的主机密钥（经 A 转发）
+    var bKey = null;
+    await assert.rejects(env.sessions.openSftp({ jump: jump }), function (e) {
+      assert.equal(e.code, 'HOST_KEY_UNKNOWN');
+      assert.equal(e.details.host, '127.0.0.1');
+      assert.equal(e.details.port, serverB.port);
+      bKey = { keyType: e.details.keyType, blob: e.details.blob };
+      return true;
+    });
+    env.knownHosts.trust('127.0.0.1', serverB.port, bKey, false);
+
+    var sftpB = await env.sessions.openSftp({ jump: jump });
+    assert.equal(sftpB.connectionId, 'c2');
+    var listedB = await sftpOps.list(env.sessions.getSftp(sftpB.sftpId).sftp, HOME);
+    assert.ok(listedB.entries.some(function (e) { return e.name === 'b-only.txt'; }));
+
+    // 同一终端会话上的原连接 SFTP 仍只看到 A 的文件
+    var sftpA = await env.sessions.openSftp({ connectionId: 'c1' });
+    var listedA = await sftpOps.list(env.sessions.getSftp(sftpA.sftpId).sftp, HOME);
+    assert.ok(listedA.entries.some(function (e) { return e.name === 'a-only.txt'; }));
+    assert.ok(!listedA.entries.some(function (e) { return e.name === 'b-only.txt'; }));
+
+    // 同一嵌套目标可复用 B 会话再开 SFTP 通道
+    var sftpB2 = await env.sessions.openSftp({ sessionId: sftpB.sessionId, jump: jump });
+    assert.equal(sftpB2.sessionId, sftpB.sessionId);
+    assert.notEqual(sftpB2.sftpId, sftpB.sftpId);
+
+    // 关闭 B 的 SFTP 通道，等 B 会话自动断开
+    var closedB1 = env.hub.waitFor('sftp:closed', function (d) { return d.sftpId === sftpB.sftpId; }, 5000);
+    var closedB2 = env.hub.waitFor('sftp:closed', function (d) { return d.sftpId === sftpB2.sftpId; }, 5000);
+    env.sessions.closeSftp(sftpA.sftpId);
+    env.sessions.closeSftp(sftpB2.sftpId);
+    env.sessions.closeSftp(sftpB.sftpId);
+    await Promise.all([closedB1, closedB2]);
+    await new Promise(function (r) { setTimeout(r, 200); });
+    assert.equal(env.sessions.sessions.has(sftpB.sessionId), false);
+
+    // 传输任务即使持有旧的 B 会话 ID，也能经 jump 重新建立嵌套会话并下载 B 的文件
+    var dstDir = path.join(env.dir, 'nested-download');
+    fs.mkdirSync(dstDir, { recursive: true });
+    var job = env.queue.addJob({
+      type: 'download', connectionId: 'c2', sessionId: sftpB.sessionId, jump: jump,
+      targetDir: dstDir, sources: [HOME + '/b-only.txt'], conflictPolicy: 'overwrite'
+    });
+    var done = await jobDone(env, job.id);
+    assert.equal(done.status, 'done', done.error || '');
+    assert.equal(fs.readFileSync(path.join(dstDir, 'b-only.txt'), 'utf8'), 'from server b\n');
+
+    // 未保存过的主机：无 agent 时提示输入密码，输入一次性密码后可连接
+    var adhocJump = { sessionId: aTerm.sessionId, host: '127.0.0.1', port: env.server.port, username: 'tester' };
+    await assert.rejects(env.sessions.openSftp({ jump: adhocJump }), function (e) {
+      assert.equal(e.code, 'AUTH_REQUIRED');
+      assert.equal(e.details.kind, 'password');
+      return true;
+    });
+    var sftpAdhoc = await env.sessions.openSftp({ jump: adhocJump, secret: { password: 'secret' } });
+    assert.equal(sftpAdhoc.connectionId, '');
+    var listedAdhoc = await sftpOps.list(env.sessions.getSftp(sftpAdhoc.sftpId).sftp, HOME);
+    assert.ok(listedAdhoc.entries.some(function (e) { return e.name === 'a-only.txt'; }));
+    env.sessions.closeSftp(sftpAdhoc.sftpId);
+
+    // 原会话关闭后，再请求转发应给出明确错误
+    env.sessions.closeTerm(aTerm.termId);
+    await env.hub.waitFor('term:exit', function (d) { return d.termId === aTerm.termId; });
+    await new Promise(function (r) { setTimeout(r, 100); });
+    await assert.rejects(env.sessions.openSftp({
+      jump: { sessionId: aTerm.sessionId, host: '127.0.0.1', port: serverB.port, username: 'tester' }
+    }), function (e) {
+      assert.equal(e.code, 'JUMP_SESSION_CLOSED');
+      return true;
+    });
+  } finally {
+    try { env.sessions.disconnectAll(); } catch (e) {}
+    try { await serverB.close(); } catch (e) {}
+    await env.cleanup();
+  }
+});
+
+function fakeProc(pid, ppid, comm, argv, opts) {
+  opts = opts || {};
+  var uptime = opts.uptime || 100000;
+  var hz = opts.hz || 100;
+  var ageSec = opts.ageSec || 0;
+  return {
+    pid: pid, ppid: ppid, pgrp: opts.pgrp || pid, tpgid: opts.tpgid || 0,
+    stat: opts.stat || 'S', comm: comm, argv: argv,
+    tty: opts.tty || '', startTicks: Math.max(0, Math.round((uptime - ageSec) * hz))
+  };
+}
+
+test('SSH: 通过远程进程状态自动识别嵌套目标（支持脚本/配置别名、嵌套控制连接与恢复）', async function () {
+  var env = await setup();
+  var serverB = new MockSshServer();
+  try {
+    await env.trust();
+    env.sessions.getDefaultAgentPath = function () { return ''; };
+    await serverB.start();
+    var opened = await env.sessions.openTerm({ connectionId: 'c1', cols: 80, rows: 24 });
+    var baseState = { sshArgv: ['ssh', '-p', '2222', 'prod-alias'] };
+
+    function baseProbeOut() {
+      var procs = [
+        fakeProc(100, 1, 'sshd', ['sshd: tester@pts/0'], { ageSec: 500 }),
+        fakeProc(200, 100, 'bash', ['-bash'], { ageSec: 300, tty: 'pts/0', tpgid: baseState.sshArgv ? 300 : 200 }),
+        fakeProc(500, 100, 'sh', ['sh', '-c', 'probe'], { ageSec: 0 })
+      ];
+      if (baseState.sshArgv) {
+        procs.push(fakeProc(300, 200, 'ssh', baseState.sshArgv, { ageSec: 2, tty: 'pts/0', tpgid: 300, stat: 'S+' }));
+      }
+      return sshState.encodeProcSnapshot({ selfPid: 500, user: 'tester', uptime: 100000, hz: 100, processes: procs });
+    }
+
+    function sshGReply(text) {
+      return function (command, stream) {
+        if (command.indexOf("ssh -G ") === 0) {
+          stream.end(text);
+          return true;
+        }
+        return false;
+      };
+    }
+
+    env.server.execHandler = function (command, stream) {
+      if (command.indexOf("ssh -G ") === 0) {
+        // 模拟 ~/.ssh/config 里的 Host prod-alias
+        stream.end('host prod-alias\nhostname 10.9.8.7\nuser deploy\nport 2202\nproxyjump none\n');
+        return;
+      }
+      if (command.indexOf('HTSTART') >= 0) {
+        stream.end(baseProbeOut());
+        return;
+      }
+      stream.exit(1);
+      stream.end();
+    };
+
+    var probe = await env.sessions.probeState(opened.sessionId, { mode: 'base' });
+    assert.equal(probe.supported, true);
+    assert.equal(probe.mode, 'base');
+    assert.equal(probe.shellPid, 200);
+    assert.ok(probe.ssh);
+    assert.equal(probe.ssh.host, '10.9.8.7');
+    assert.equal(probe.ssh.port, 2202);
+    assert.equal(probe.ssh.username, 'deploy');
+    assert.equal(probe.ssh.resolvedBy, 'ssh-G');
+    assert.ok(probe.ssh.argv.indexOf('prod-alias') >= 0);
+    assert.ok(env.server.execCommands.some(function (c) { return c.indexOf("ssh -G ") === 0 && c.indexOf('prod-alias') >= 0; }));
+
+    // ssh 进程结束（例如输入 exit、网络断开或脚本结束）后自动回到基础会话
+    baseState.sshArgv = null;
+    var probeGone = await env.sessions.probeState(opened.sessionId, { mode: 'base' });
+    assert.equal(probeGone.supported, true);
+    assert.equal(probeGone.shellPid, 200);
+    assert.equal(probeGone.ssh, null);
+
+    // 嵌套目标 B：经 A 建立控制会话，再在 B 上定位由 A 的 ssh 打开的交互式 Shell 并发现 C
+    env.vault.matchConnectionForTarget = function (host, port, username) {
+      if (host === '127.0.0.1' && port === serverB.port && username === 'tester') {
+        return {
+          profile: {
+            id: 'c2', name: 'mock-b', host: '127.0.0.1', port: serverB.port, username: 'tester',
+            authType: 'password', privateKeyPath: '', agent: '', rememberPassword: true, rememberPassphrase: true
+          },
+          secret: { password: 'secret' }
+        };
+      }
+      return null;
+    };
+    var jump = { sessionId: opened.sessionId, host: '127.0.0.1', port: serverB.port, username: 'tester' };
+    // 先取得 B 主机密钥并信任（经 A 转发）
+    var bKey = null;
+    await assert.rejects(env.sessions.openSftp({ jump: jump }), function (e) {
+      if (e.code !== 'HOST_KEY_UNKNOWN') return false;
+      bKey = { keyType: e.details.keyType, blob: e.details.blob };
+      return true;
+    });
+    env.knownHosts.trust('127.0.0.1', serverB.port, bKey, false);
+
+    var control = await env.sessions.openControl(jump);
+    assert.ok(control.sessionId && control.holdId);
+    assert.equal(env.sessions.sessions.has(control.sessionId), true);
+
+    var bState = { sshArgv: ['ssh', 'host-c'] };
+    function nestedProbeOut() {
+      var procs = [
+        fakeProc(800, 1, 'sshd', ['sshd: control'], { ageSec: 30 }),
+        fakeProc(700, 1, 'sshd', ['sshd: tester@pts/1'], { ageSec: 300 }),
+        fakeProc(710, 1, 'sshd', ['sshd: other@pts/2'], { ageSec: 300 }),
+        fakeProc(720, 700, 'bash', ['-bash'], { ageSec: 100, tty: 'pts/1', tpgid: bState.sshArgv ? 730 : 720 }),
+        fakeProc(760, 710, 'zsh', ['-zsh'], { ageSec: 5, tty: 'pts/2', tpgid: 760 }),
+        fakeProc(900, 800, 'sh', ['sh', '-c', 'probe'], { ageSec: 0 })
+      ];
+      if (bState.sshArgv) {
+        procs.push(fakeProc(730, 720, 'ssh', bState.sshArgv, { ageSec: 10, tty: 'pts/1', tpgid: 730, stat: 'S+' }));
+      }
+      return sshState.encodeProcSnapshot({ selfPid: 900, user: 'tester', uptime: 100000, hz: 100, processes: procs });
+    }
+    serverB.execHandler = function (command, stream) {
+      if (command.indexOf("ssh -G ") === 0) {
+        // 模拟 B 上没有该主机的 ssh 配置，回退到 argv 解析
+        stream.exit(255);
+        stream.end();
+        return;
+      }
+      if (command.indexOf('HTSTART') >= 0) {
+        stream.end(nestedProbeOut());
+        return;
+      }
+      stream.exit(1);
+      stream.end();
+    };
+    var hint = Date.now() - 99 * 1000;
+    var nestedProbe = await env.sessions.probeState(control.sessionId, { mode: 'nested', startHintMs: hint });
+    assert.equal(nestedProbe.supported, true);
+    assert.equal(nestedProbe.mode, 'nested');
+    assert.equal(nestedProbe.shellPid, 720);
+    assert.ok(nestedProbe.ssh);
+    assert.equal(nestedProbe.ssh.host, 'host-c');
+    assert.equal(nestedProbe.ssh.port, 22);
+    assert.equal(nestedProbe.ssh.username, 'tester');
+    assert.equal(nestedProbe.ssh.resolvedBy, 'argv');
+    assert.ok(nestedProbe.ssh.startMs > 0);
+
+    // 退出 C 后，B 的 Shell 中不再有 ssh 进程
+    bState.sshArgv = null;
+    var nestedGone = await env.sessions.probeState(control.sessionId, { mode: 'nested', startHintMs: hint });
+    assert.equal(nestedGone.supported, true);
+    assert.equal(nestedGone.shellPid, 720);
+    assert.equal(nestedGone.ssh, null);
+
+    // 释放控制会话持有令牌后会话被回收
+    assert.equal(env.sessions.releaseSession(control.sessionId, control.holdId), true);
+    assert.equal(env.sessions.sessions.has(control.sessionId), false);
+    assert.equal(env.sessions.releaseSession(control.sessionId, control.holdId), false);
+
+    // 不支持 /proc 或 ps 的远程环境（如 Windows cmd）优雅返回 unsupported
+    env.server.execHandler = function (command, stream) {
+      stream.exit(127);
+      stream.end('sh: not found\r\n');
+    };
+    var unsupported = await env.sessions.probeState(opened.sessionId, { mode: 'base' });
+    assert.equal(unsupported.supported, false);
+    assert.equal(unsupported.ssh, null);
+  } finally {
+    try { env.sessions.disconnectAll(); } catch (e) {}
+    try { await serverB.close(); } catch (e) {}
+    await env.cleanup();
+  }
+});

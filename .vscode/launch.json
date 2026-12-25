@@ -1,0 +1,26 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Launch HTerm (integratedTerminal)",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "${workspaceFolder}/node_modules/.bin/electron",
+      "args": ["."],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "outputCapture": "std",
+      "windows": {
+        "runtimeExecutable": "${workspaceFolder}/node_modules/.bin/electron.cmd"
+      },
+      "env": {
+        // 调试会话使用独立的开发数据目录，不读写正式保险库
+        "HTERM_DATA_DIR": "${workspaceFolder}/.hterm-dev-data",
+        "ELECTRON_ENABLE_LOGGING": "true",
+        "VSCODE_DEBUG": "true",
+        "DEBUG_MODE": "1",
+        "NODE_ENV": "development"
+      }
+    }
+  ]
+}

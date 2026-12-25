@@ -1,0 +1,40 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+out/
+build/
+release/
+*.exe
+*.AppImage
+*.deb
+*.rpm
+
+# Logs
+*.log
+logs/
+npm-debug.log*
+
+# Environment & local config
+.env
+.env.*
+!.env.example
+*.local
+.hterm-dev-data/
+
+# Editor & IDE
+# .vscode 配置随仓库提交，便于统一调试与排除 dist 监听
+.idea/
+*.swp
+*.swo
+*.tmp
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Test & coverage
+coverage/
+.nyc_output/

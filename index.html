@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>HTerm · SSH 终端与文件传输</title>
+  <link rel="stylesheet" href="lib/xterm/xterm.css">
+  <link rel="stylesheet" href="res/app.css">
+</head>
+<body>
+  <div id="app">
+    <header class="app-header">
+      <div class="brand">
+        <img class="brand-logo" src="res/img/hterm.png" alt="HTerm">
+        <div class="brand-text">
+          <div class="brand-name">HTerm</div>
+          <div class="brand-sub">SSH 终端与文件传输</div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button class="pill-wrap" id="btn-vault-pill" type="button">
+          <span class="vault-pill locked" id="vault-pill">
+            <span class="pill-dot"></span>
+            <span class="pill-text">检查中…</span>
+          </span>
+        </button>
+        <button class="btn btn-ghost btn-sm" id="btn-settings" type="button" title="设置、帮助与关于">
+          <svg class="btn-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>设置</span>
+        </button>
+        <button class="btn btn-ghost btn-sm" id="btn-security" type="button">安全设置</button>
+        <button class="btn btn-ghost btn-sm" id="btn-lock" type="button">锁定</button>
+        <button class="btn btn-ghost btn-sm" id="btn-open-logs" type="button">日志</button>
+        <button class="btn btn-ghost btn-sm btn-icon-only" id="btn-minimal" type="button" title="进入极简模式：只保留标签页与内容区域" aria-label="极简模式">
+          <svg class="btn-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="app-body">
+      <aside class="sidebar">
+        <div class="sidebar-head">
+          <div>
+            <div class="sidebar-title">连接</div>
+            <div class="sidebar-sub">已保存的 SSH 主机</div>
+          </div>
+          <div class="sidebar-head-actions">
+            <button class="btn btn-ghost btn-sm" id="btn-select-conn" type="button" title="多选并批量删除连接">多选</button>
+            <button class="btn btn-ghost btn-sm" id="btn-batch-conn" type="button" title="批量设置连接信息（文本格式）">批量</button>
+            <button class="btn btn-primary btn-sm" id="btn-new-conn" type="button">+ 新建</button>
+          </div>
+        </div>
+        <div class="sidebar-controls">
+          <div class="search-wrap">
+            <input class="input search-input" id="conn-search" type="search" placeholder="搜索名称、主机、用户或分组" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="select-bar hidden" id="conn-select-bar">
+            <button class="btn btn-ghost btn-sm" id="btn-select-all" type="button">全选</button>
+            <span class="select-count" id="conn-select-count">已选 0 个</span>
+            <span class="grow"></span>
+            <button class="btn btn-ghost-danger btn-sm" id="btn-delete-selected" type="button" disabled>删除所选</button>
+          </div>
+        </div>
+        <div class="conn-list" id="conn-list"></div>
+        <div class="sidebar-foot">
+          <span id="sidebar-version">HTerm</span>
+          <span>Electron 22</span>
+        </div>
+      </aside>
+
+      <main class="main-area">
+        <div class="tabbar-wrap">
+          <div class="tabbar" id="tabbar" role="tablist"></div>
+          <div class="tabbar-actions" id="tabbar-actions">
+            <div class="tab-filter-wrap" id="tabbar-conn-filter-wrap">
+              <svg class="filter-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input class="tab-filter-input" id="tabbar-conn-filter" type="search" placeholder="搜索连接…" title="搜索连接信息并打开连接" autocomplete="off" spellcheck="false" aria-label="搜索连接信息并打开连接" aria-haspopup="listbox" aria-expanded="false">
+            </div>
+            <button class="tab-action-btn" id="tabbar-transfer-btn" type="button" title="文件传输" aria-label="文件传输" disabled>
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v14"/><path d="M4 7l4-4 4 4"/><path d="M16 21V7"/><path d="M12 17l4 4 4-4"/></svg>
+            </button>
+            <button class="tab-action-btn hidden" id="tabbar-more-btn" type="button" title="更多操作" aria-label="更多操作" aria-haspopup="menu">⋯</button>
+            <button class="tab-action-btn hidden" id="tabbar-minimal-btn" type="button" title="退出极简模式" aria-label="退出极简模式">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="view-container" id="view-container">
+          <section class="view view-welcome" id="view-welcome" data-tab-id="welcome">
+            <div class="welcome-scroll">
+              <div id="welcome-body"></div>
+            </div>
+          </section>
+          <div id="terminal-container"></div>
+          <div id="sftp-container"></div>
+        </div>
+      </main>
+    </div>
+
+    <section class="transfer-drawer" id="transfer-drawer">
+      <button class="transfer-toggle" id="transfer-toggle" type="button" title="点击查看传输队列详情">
+        <span class="transfer-heading">传输队列</span>
+        <span class="transfer-badge hidden" id="transfer-badge">0</span>
+        <span class="transfer-summary" id="transfer-summary">暂无任务</span>
+        <span class="transfer-detail-hint">详情</span>
+      </button>
+    </section>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root"></div>
+
+  <script src="lib/xterm/xterm.js"></script>
+  <script src="lib/xterm/addon-fit.js"></script>
+  <script src="src/renderer/ui.js"></script>
+  <script src="src/renderer/terminal.js"></script>
+  <script src="src/renderer/sftp.js"></script>
+  <script src="src/renderer/app.js"></script>
+</body>
+</html>
