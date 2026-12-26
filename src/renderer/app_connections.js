@@ -246,7 +246,55 @@
       if (first) first.focus();
     }
 
+    var groupClickTimer = null;
+    var collapseSaveSeq = 0;
+
+    function clearGroupClickTimer() {
+      if (groupClickTimer) {
+        clearTimeout(groupClickTimer);
+        groupClickTimer = null;
+      }
+    }
+
+    function collapsedGroupList() {
+      return Object.keys(App.collapsedGroups || {}).filter(function (key) {
+        return !!App.collapsedGroups[key];
+      });
+    }
+
+    function saveCollapsedGroups(prevList) {
+      var seq = ++collapseSaveSeq;
+      call('ui:set-collapsed-groups', { groups: collapsedGroupList() }).then(function (res) {
+        if (seq !== collapseSaveSeq) return;
+        if (!res.ok) {
+          UI.toast('保存分组折叠状态失败：' + ((res.error && res.error.message) || '未知错误'), 'error');
+          if (Array.isArray(prevList)) {
+            App.collapsedGroups = {};
+            prevList.forEach(function (key) { App.collapsedGroups[key] = true; });
+            renderSidebar();
+          }
+          return;
+        }
+        var saved = res.data && res.data.collapsedGroups;
+        if (Array.isArray(saved)) {
+          App.collapsedGroups = {};
+          saved.forEach(function (key) { App.collapsedGroups[key] = true; });
+        }
+      });
+    }
+
+    function setGroupCollapsed(group, collapsed) {
+      var key = group || '';
+      if (!!App.collapsedGroups[key] === !!collapsed) return;
+      var prevList = collapsedGroupList();
+      if (collapsed) App.collapsedGroups[key] = true;
+      else delete App.collapsedGroups[key];
+      renderSidebar();
+      saveCollapsedGroups(prevList);
+    }
+
     function renderSidebar() {
+      clearGroupClickTimer();
       if (groupRenameState) {
         var activeRename = groupRenameState;
         if (typeof activeRename.cleanup === 'function') activeRename.cleanup();
@@ -296,21 +344,58 @@
         if (!b) return -1;
         return a.localeCompare(b, 'zh-CN');
       });
+      var filtering = !!App._searchText;
       names.forEach(function (g) {
+        var key = g || '';
+        // 搜索时临时展开所有分组，避免匹配的连接被折叠隐藏
+        var isCollapsed = !filtering && !!App.collapsedGroups[key];
         var labelText = g || '未分组';
         var label = el('div', {
-          className: 'group-label',
-          title: g ? '双击重命名分组' : '双击将未分组连接归入新分组'
+          className: 'group-label' + (isCollapsed ? ' collapsed' : ''),
+          role: 'button',
+          tabindex: '0',
+          'aria-expanded': isCollapsed ? 'false' : 'true',
+          title: g
+            ? '单击折叠/展开，双击重命名分组'
+            : '单击折叠/展开，双击将未分组连接归入新分组'
         }, [
+          el('span', { className: 'group-toggle', text: isCollapsed ? '▸' : '▾', 'aria-hidden': 'true' }),
           el('span', { className: 'group-name', text: labelText, title: labelText }),
           el('span', { className: 'group-count', text: String(groups[g].length) })
         ]);
+        label.addEventListener('click', function (e) {
+          if (groupRenameState) return;
+          if (e.target.closest && e.target.closest('.group-rename-input')) return;
+          if (filtering) return;
+          // 延迟执行单击折叠，等待双击事件；双击时取消
+          if (groupClickTimer) return;
+          groupClickTimer = setTimeout(function () {
+            groupClickTimer = null;
+            setGroupCollapsed(g, !isCollapsed);
+          }, 220);
+        });
         label.addEventListener('dblclick', function (e) {
           e.preventDefault();
           e.stopPropagation();
+          clearGroupClickTimer();
           beginGroupRename(g, label, groups[g].length);
         });
+        label.addEventListener('keydown', function (e) {
+          if (e.target !== label) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            e.stopPropagation();
+            clearGroupClickTimer();
+            if (!filtering) setGroupCollapsed(g, !isCollapsed);
+          } else if (e.key === 'F2') {
+            e.preventDefault();
+            e.stopPropagation();
+            clearGroupClickTimer();
+            beginGroupRename(g, label, groups[g].length);
+          }
+        });
         list.appendChild(label);
+        if (isCollapsed) return;
         groups[g].sort(function (a, b) { return (a.name || '').localeCompare(b.name || '', 'zh-CN'); });
         groups[g].forEach(function (c) {
           list.appendChild(buildConnItem(c));
@@ -403,6 +488,15 @@
         return;
       }
       await loadConnections();
+      var oldGroupKey = fromGroup || '';
+      var newGroupKey = toGroup || '';
+      if (oldGroupKey !== newGroupKey && App.collapsedGroups[oldGroupKey]) {
+        var prevCollapsed = collapsedGroupList();
+        delete App.collapsedGroups[oldGroupKey];
+        if (!exists && !App.collapsedGroups[newGroupKey]) App.collapsedGroups[newGroupKey] = true;
+        renderSidebar();
+        saveCollapsedGroups(prevCollapsed);
+      }
       var data = res.data || {};
       UI.toast('分组已重命名为“' + toGroup + '”' + (data.merged ? '，已合并到现有分组' : ''), 'success');
     }

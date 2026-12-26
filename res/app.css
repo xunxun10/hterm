@@ -207,9 +207,11 @@ input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px;
 .sidebar-empty { margin: 14px 8px; padding: 16px 12px; border: 1px dashed #2a405f; border-radius: 10px; text-align: center; color: var(--muted); font-size: 12.5px; display: grid; gap: 8px; justify-items: center; }
 .sidebar-empty-title { color: var(--text-2); font-weight: 600; font-size: 13px; }
 .sidebar-empty-text { line-height: 1.55; }
-.group-label { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 10px 9px 5px; font-size: 11px; color: var(--muted-2); font-weight: 700; letter-spacing: 0.7px; text-transform: uppercase; min-width: 0; cursor: default; user-select: none; }
-.group-label > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.group-label.editing { padding-top: 5px; padding-bottom: 2px; text-transform: none; letter-spacing: 0; }
+.group-label { display: flex; align-items: center; gap: 5px; padding: 10px 9px 5px; font-size: 11px; color: var(--muted-2); font-weight: 700; letter-spacing: 0.7px; text-transform: uppercase; min-width: 0; cursor: pointer; user-select: none; border-radius: 6px; outline: none; }
+.group-label:hover, .group-label:focus-visible { color: var(--text-2); }
+.group-toggle { flex: 0 0 auto; width: 11px; text-align: center; font-size: 10px; line-height: 1; opacity: 0.85; }
+.group-label .group-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-label.editing { padding-top: 5px; padding-bottom: 2px; text-transform: none; letter-spacing: 0; cursor: default; }
 .group-rename-input { flex: 1 1 auto; min-width: 0; height: 26px; padding: 3px 8px; font-size: 12px; font-weight: 600; letter-spacing: 0; text-transform: none; user-select: text; }
 .group-count { flex: 0 0 auto; background: #16243c; border-radius: 99px; padding: 1px 7px; font-size: 10px; color: var(--muted); letter-spacing: 0; }
 

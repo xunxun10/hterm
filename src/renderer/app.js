@@ -64,6 +64,7 @@
     els: {},
     selectMode: false,
     selectedConnIds: {},
+    collapsedGroups: {},
     _searchText: ''
   };
   window.App = App;
@@ -120,6 +121,10 @@
       App.theme = normalizeTheme(pref.data.theme);
       App.sshProtocol = !!pref.data.sshProtocol;
       App.sshProtocolRegistered = !!pref.data.sshProtocolRegistered;
+      App.collapsedGroups = {};
+      (pref.data.collapsedGroups || []).forEach(function (group) {
+        if (typeof group === 'string') App.collapsedGroups[group] = true;
+      });
     }
     applyTheme();
     applyMinimalMode();

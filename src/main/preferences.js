@@ -7,6 +7,7 @@ const { app, screen } = require('electron');
 const ctx = require('./shared');
 const MyLog = require('../../util/my_log');
 const WindowState = require('../../module/window_state');
+const GroupCollapse = require('../../module/group_collapse');
 const { extractSshLinks } = require('../../module/ssh_url');
 
 const { wrap, stringArg, AppError } = ctx;
@@ -22,6 +23,7 @@ function loadUiState() {
   ctx.minimalMode = false;
   ctx.theme = 'dark';
   ctx.sshProtocolEnabled = false;
+  ctx.collapsedGroups = [];
   ctx.windowStates = {};
   try {
     var data = JSON.parse(fs.readFileSync(uiStatePath(), 'utf8'));
@@ -31,6 +33,7 @@ function loadUiState() {
     if (data && data.minimalMode === true) ctx.minimalMode = true;
     if (data && data.theme === 'light') ctx.theme = 'light';
     if (data && data.sshProtocol === true) ctx.sshProtocolEnabled = true;
+    if (data && data.collapsedGroups) ctx.collapsedGroups = GroupCollapse.normalize(data.collapsedGroups);
     if (data && data.windowStates && typeof data.windowStates === 'object') {
       ['main', 'vnc', 'rdp'].forEach(function (key) {
         var state = WindowState.normalize(data.windowStates[key]);
@@ -47,6 +50,7 @@ function saveUiState() {
       minimalMode: !!ctx.minimalMode,
       theme: ctx.theme,
       sshProtocol: !!ctx.sshProtocolEnabled,
+      collapsedGroups: ctx.collapsedGroups,
       windowStates: ctx.windowStates
     }, null, 2), { encoding: 'utf8', mode: 0o600 });
   } catch (e) {
@@ -190,8 +194,15 @@ wrap('ui:get', async function () {
     minimalMode: !!ctx.minimalMode,
     theme: ctx.theme,
     sshProtocol: !!ctx.sshProtocolEnabled,
-    sshProtocolRegistered: ctx.sshProtocolEnabled ? isSshProtocolClient() : false
+    sshProtocolRegistered: ctx.sshProtocolEnabled ? isSshProtocolClient() : false,
+    collapsedGroups: ctx.collapsedGroups.slice()
   };
+});
+
+wrap('ui:set-collapsed-groups', async function (p) {
+  ctx.collapsedGroups = GroupCollapse.normalize(p && p.groups);
+  saveUiState();
+  return { collapsedGroups: ctx.collapsedGroups.slice() };
 });
 
 wrap('system:set-ssh-protocol', async function (p) {
