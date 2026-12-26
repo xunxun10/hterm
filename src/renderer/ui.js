@@ -260,7 +260,7 @@
       label: opts.label || '密码',
       type: 'password',
       placeholder: opts.placeholder || '',
-      hint: opts.hint || '仅用于本次连接，不会保存；保存到保险库请在编辑连接中设置。',
+      hint: opts.hint || '仅用于本次连接，不会保存；保存到保险箱请在编辑连接中设置。',
       confirmText: '连接'
     });
   }

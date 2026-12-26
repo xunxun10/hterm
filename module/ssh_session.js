@@ -4,7 +4,6 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { Client } = require('ssh2');
 const { AppError } = require('../util/errors');
 const MyLog = require('../util/my_log');
 const { KnownHosts } = require('./known_hosts');
@@ -41,6 +40,13 @@ function defaultAgentPath() {
 function jumpKeyOf(jump) {
   return String(jump.sessionId || '') + '|' + String(jump.host || '').trim().toLowerCase() + '|' +
     (parseInt(jump.port, 10) || 22) + '|' + String(jump.username || '').trim();
+}
+
+// 延迟加载 ssh2，减少应用启动时主进程的模块加载耗时
+var ssh2Module = null;
+function createSshClient() {
+  if (!ssh2Module) ssh2Module = require('ssh2');
+  return new ssh2Module.Client();
 }
 
 function normalizeJump(jump) {
@@ -99,12 +105,17 @@ class SshSessionManager {
       try {
         matched = this.vault.getConnectionForConnect(connectionId);
       } catch (e) {
-        if (!(e instanceof AppError && e.code === 'NOT_FOUND')) throw e;
+        if (!(e instanceof AppError && (e.code === 'NOT_FOUND' || e.code === 'VAULT_LOCKED'))) throw e;
         matched = null;
       }
     }
     if (!matched && typeof this.vault.matchConnectionForTarget === 'function') {
-      matched = this.vault.matchConnectionForTarget(jump.host, jump.port, jump.username);
+      try {
+        matched = this.vault.matchConnectionForTarget(jump.host, jump.port, jump.username);
+      } catch (e) {
+        if (!(e instanceof AppError && e.code === 'VAULT_LOCKED')) throw e;
+        matched = null;
+      }
     }
     if (matched) {
       var profile = Object.assign({}, matched.profile, {
@@ -150,7 +161,7 @@ class SshSessionManager {
     var host = String(profile.host || '').trim();
     var port = parseInt(profile.port, 10) || 22;
     var username = String(profile.username || '').trim();
-    var client = new Client();
+    var client = createSshClient();
     var session = {
       id: crypto.randomUUID(),
       connectionId: connectionId,
@@ -631,6 +642,18 @@ class SshSessionManager {
     this.sessions.forEach(function (s, id) { ids.push(id); });
     var uniq = Array.from(new Set(ids));
     uniq.forEach(function (id) { self.closeSession(id); });
+  }
+
+  /** 仅断开属于指定连接（保险箱连接及其密码共用方）的会话 */
+  disconnectByConnectionIds(connectionIds) {
+    var set = connectionIds instanceof Set ? connectionIds : new Set(connectionIds || []);
+    if (!set.size) return;
+    var self = this;
+    var ids = [];
+    this.sessions.forEach(function (s, id) {
+      if (s && s.connectionId && set.has(s.connectionId)) ids.push(id);
+    });
+    ids.forEach(function (id) { self.closeSession(id); });
   }
 
   // ==================== 终端通道 ====================

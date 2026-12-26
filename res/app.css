@@ -150,20 +150,23 @@ select.input option { background: #101c31; color: var(--text); }
 
 .field { display: grid; gap: 5px; margin-bottom: 12px; min-width: 0; }
 .field-label { font-size: 12px; color: var(--text-2); font-weight: 600; letter-spacing: 0.2px; }
+.field-label[title] { cursor: help; }
 .field-hint { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
 .form-error { color: #fca5a5; font-size: 12.5px; min-height: 18px; margin: 4px 0 6px; white-space: pre-wrap; }
 .form-grid { display: grid; gap: 12px; min-width: 0; }
 .form-grid.two { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-.form-grid.host-grid { grid-template-columns: calc((100% - 12px) / 2) minmax(0, 1fr) 96px; }
+.form-grid.host-grid { grid-template-columns: calc((100% - 12px) / 2) minmax(0, 1fr) 96px; margin-bottom: 10px; }
 .form-grid.auth-row { align-items: start; }
 .form-grid.auth-row.single-col { grid-template-columns: minmax(0, 1fr); }
 .conn-name-row { margin-top: 12px; }
-.protocol-row { margin-bottom: 5px; }
-.protocol-hint { margin: 0 0 10px; min-height: 16px; line-height: 1.5; }
+.protocol-row { margin-bottom: 10px; }
 .form-grid.two .field, .form-grid.host-grid .field { margin-bottom: 2px; }
-.host-range-hint { margin: 5px 0 16px; min-height: 17px; line-height: 1.5; }
+.host-range-hint { margin: -4px 0 10px; line-height: 1.5; }
 .host-range-hint.error { color: #fca5a5; }
 .form-box { display: block; }
+.conn-form-error { min-height: 0; margin: 6px 0 0; }
+.conn-form-error:empty { display: none; }
+.conn-name-row .field { margin-bottom: 0; }
 .auth-section { padding-top: 4px; }
 .check-row { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 2px 0 6px; }
 .checkline { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-2); cursor: pointer; user-select: none; }
@@ -202,8 +205,10 @@ input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px;
 .sidebar-empty { margin: 14px 8px; padding: 16px 12px; border: 1px dashed #2a405f; border-radius: 10px; text-align: center; color: var(--muted); font-size: 12.5px; display: grid; gap: 8px; justify-items: center; }
 .sidebar-empty-title { color: var(--text-2); font-weight: 600; font-size: 13px; }
 .sidebar-empty-text { line-height: 1.55; }
-.group-label { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 10px 9px 5px; font-size: 11px; color: var(--muted-2); font-weight: 700; letter-spacing: 0.7px; text-transform: uppercase; min-width: 0; }
+.group-label { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 10px 9px 5px; font-size: 11px; color: var(--muted-2); font-weight: 700; letter-spacing: 0.7px; text-transform: uppercase; min-width: 0; cursor: default; user-select: none; }
 .group-label > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-label.editing { padding-top: 5px; padding-bottom: 2px; text-transform: none; letter-spacing: 0; }
+.group-rename-input { flex: 1 1 auto; min-width: 0; height: 26px; padding: 3px 8px; font-size: 12px; font-weight: 600; letter-spacing: 0; text-transform: none; user-select: text; }
 .group-count { flex: 0 0 auto; background: #16243c; border-radius: 99px; padding: 1px 7px; font-size: 10px; color: var(--muted); letter-spacing: 0; }
 
 .conn-item {
@@ -227,6 +232,9 @@ input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px;
 .proto-chip.proto-rdp { color: #c4b5fd; border-color: rgba(167, 139, 250, 0.38); background: rgba(167, 139, 250, 0.10); }
 .conn-filter-name { display: inline-flex; align-items: center; gap: 6px; }
 .recent-name { display: flex; align-items: center; gap: 6px; }
+.lock-icon-wrap { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; color: var(--muted); line-height: 0; opacity: 0.8; }
+.lock-icon-wrap svg { display: block; width: 12px; height: 12px; }
+.conn-lock { margin-left: 1px; }
 .mini-chip { font-size: 10px; padding: 1px 6px; border-radius: 5px; background: #17263f; color: #a9bdd8; border: 1px solid #22385a; white-space: nowrap; max-width: 110px; overflow: hidden; text-overflow: ellipsis; }
 .mini-chip.saved { background: rgba(45, 212, 191, 0.1); border-color: rgba(45, 212, 191, 0.3); color: #99f6e4; }
 .mini-chip.warn { background: rgba(251, 191, 36, 0.12); border-color: rgba(251, 191, 36, 0.4); color: #fde68a; }
@@ -528,8 +536,8 @@ input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px;
 .modal-close { width: 28px; height: 28px; border-radius: 7px; border: 0; background: transparent; color: var(--muted); font-size: 19px; line-height: 1; display: grid; place-items: center; }
 .modal-close:hover { background: rgba(148, 163, 184, 0.14); color: var(--text); }
 .modal-body { padding: 18px 20px; overflow-y: auto; min-height: 0; }
-.modal-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 12px 20px 15px; border-top: 1px solid var(--border-soft); background: #0d182b; }
-.modal-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+.modal-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 14px 20px 12px; border-top: 1px solid var(--border-soft); background: #0d182b; }
+.modal-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 18px; }
 .modal-actions.left { justify-content: flex-start; }
 .confirm-box { padding: 2px 0 4px; }
 .confirm-text { margin: 0 0 8px; font-size: 14px; font-weight: 600; color: var(--text); }
@@ -544,6 +552,7 @@ input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px;
 .security-box { display: block; }
 .security-box .form-grid .field { margin-bottom: 0; }
 .security-box > .field { margin-bottom: 12px; }
+.security-box .modal-actions { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border-soft); }
 .security-box .form-error { min-height: 0; margin: 8px 0 0; }
 .security-box .form-error:empty { display: none; }
 .mode-card { padding: 13px 14px; border-radius: 11px; border: 1px solid #243b5c; background: #0d192c; margin-bottom: 12px; }

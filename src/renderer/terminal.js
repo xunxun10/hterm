@@ -3,6 +3,41 @@
 (function () {
   var UI = window.UI;
 
+  // 启动时不加载 xterm.js 及其样式，首次打开终端标签时再按需加载
+  var xtermLoadPromise = null;
+  function hasXterm() {
+    return typeof window.Terminal === 'function' && window.FitAddon && typeof window.FitAddon.FitAddon === 'function';
+  }
+  function loadScriptOnce(src) {
+    return new Promise(function (resolve, reject) {
+      var s = document.createElement('script');
+      s.src = src;
+      s.async = false;
+      s.onload = function () { resolve(); };
+      s.onerror = function () { reject(new Error('加载终端组件失败：' + src)); };
+      document.head.appendChild(s);
+    });
+  }
+  function ensureXtermLoaded() {
+    if (hasXterm()) return Promise.resolve();
+    if (xtermLoadPromise) return xtermLoadPromise;
+    if (!document.getElementById('xterm-css')) {
+      var link = document.createElement('link');
+      link.id = 'xterm-css';
+      link.rel = 'stylesheet';
+      link.href = 'lib/xterm/xterm.css';
+      document.head.appendChild(link);
+    }
+    xtermLoadPromise = loadScriptOnce('lib/xterm/xterm.js')
+      .then(function () { return loadScriptOnce('lib/xterm/addon-fit.js'); })
+      .then(function () { return true; })
+      .catch(function (err) {
+        xtermLoadPromise = null;
+        throw err;
+      });
+    return xtermLoadPromise;
+  }
+
   var TERMINAL_THEMES = {
     dark: {
       background: '#0a1120', foreground: '#dbe7f5', cursor: '#5eead4', cursorAccent: '#0a1120',
@@ -148,10 +183,32 @@
     tab.baseTarget = this._makeBaseTarget(tab);
     tab.activeTarget = tab.baseTarget;
     this.tabs.set(tab.id, tab);
-    this._createTerminal(tab);
-    this.app.activateTab(tab.id);
-    this._attemptOpen(tab, null);
+    if (hasXterm()) {
+      this._createTerminal(tab);
+      this.app.activateTab(tab.id);
+      this._attemptOpen(tab, null);
+    } else {
+      this.app.activateTab(tab.id);
+      this._loadXtermFor(tab);
+    }
     return tab;
+  };
+
+  TerminalTabs.prototype._loadXtermFor = function (tab) {
+    var self = this;
+    if (tab.disposed || tab._loadingXterm) return;
+    tab._loadingXterm = true;
+    ensureXtermLoaded().then(function () {
+      tab._loadingXterm = false;
+      if (tab.disposed) return;
+      if (!tab.term) self._createTerminal(tab);
+      self.fitTab(tab);
+      self._attemptOpen(tab, null);
+    }, function (err) {
+      tab._loadingXterm = false;
+      if (tab.disposed) return;
+      self._fail(tab, { message: (err && err.message) || '加载终端组件失败' });
+    });
   };
 
   TerminalTabs.prototype._makeBaseTarget = function (tab) {
@@ -957,6 +1014,11 @@
       tab.termId = null;
     }
     tab.sessionId = '';
+    if (!tab.term) {
+      this._resetTargetState(tab);
+      this._loadXtermFor(tab);
+      return;
+    }
     tab.term.reset();
     if (tab.highlighter) tab.highlighter.reset();
     this._resetTargetState(tab);

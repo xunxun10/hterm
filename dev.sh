@@ -5,9 +5,15 @@
 S_DIR="$(cd "$(dirname "$0")" && pwd)"
 PKG="$S_DIR/package.json"
 
-function Info() { echo -e "\033[32m[HTerm]\033[0m $1"; }
-function Error() { echo -e "\033[31m[HTerm] 错误:\033[0m $1" >&2; }
+function Info() { echo -e "\033[32m[$(date '+%Y-%m-%d %H:%M:%S')] [HTerm]\033[0m $1"; }
+function Error() { echo -e "\033[31m[$(date '+%Y-%m-%d %H:%M:%S')] [HTerm] 错误:\033[0m $1" >&2; }
 function CheckOption() { if [ $? -ne 0 ]; then Error "${1:-操作失败}"; exit 1; fi; }
+
+function _elapsed() {
+  local t_start=$1
+  local elapsed=$(($(date +%s) - t_start))
+  Info "耗时: ${elapsed}s"
+}
 
 function pkg_version() {
   node -e "console.log(require(process.argv[1]).version)" "$PKG"
@@ -26,6 +32,43 @@ function target_name() {
   esac
 }
 
+function _detect_platform() {
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+      dist_dir="dist/win-unpacked"
+      ZA="$S_DIR/node_modules/7zip-bin/win/x64/7za.exe"
+      label_file="dist.files.md5.win.txt"
+      platform_suffix="win32-x64"
+      ;;
+    Linux)
+      case "$(uname -m)" in
+        aarch64|arm64|armv8*)
+          dist_dir="dist/linux-arm64-unpacked"
+          ZA="$S_DIR/node_modules/7zip-bin/linux/arm64/7za"
+          label_file="dist.files.md5.txt"
+          platform_suffix="linux-arm64"
+          ;;
+        *)
+          Error "不支持的平台架构: $(uname -m)"
+          exit 1
+          ;;
+      esac
+      ;;
+    *)
+      Error "不支持的平台: $(uname -s)"
+      exit 1
+      ;;
+  esac
+}
+
+# 生成目录内文件 md5 标签，失败时返回非 0
+# $1=目标目录 $2=标签文件
+function _md5_label() {
+  local dir=$1
+  local out=$2
+  ( set -o pipefail; find "$dir" -type f -print0 | xargs -0 -r md5sum | sort ) > "$out"
+}
+
 function require_modules() {
   if [ ! -d "$S_DIR/node_modules" ]; then
     Error "未找到 node_modules，请先执行: npm install --omit=optional"
@@ -36,10 +79,20 @@ function require_modules() {
 function cmd_run() {
   require_modules
   Info "启动 Electron 开发模式..."
-  cd "$S_DIR" && npm start
+  # 直接调用本地 Electron 二进制，避免 npm 启动开销
+  local electron_bin="$S_DIR/node_modules/electron/dist/electron"
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) electron_bin="$S_DIR/node_modules/electron/dist/electron.exe" ;;
+  esac
+  if [ -f "$electron_bin" ]; then
+    cd "$S_DIR" && "$electron_bin" "$S_DIR"
+  else
+    cd "$S_DIR" && npm start
+  fi
 }
 
 function cmd_new() {
+  local t_start=$(date +%s)
   local mode="${1:-}"
   local newver
   newver=$(node -e "
@@ -55,11 +108,36 @@ function cmd_new() {
   local oldver
   oldver=$(node -e "console.log(require(process.argv[1]).version)" "$PKG" 2>/dev/null)
   Info "版本号已更新为 $newver"
+  # 同步更新 README 中的版本徽章（如 shields.io/badge/version-x.y.z）
+  node -e "
+    const fs = require('fs');
+    const p = process.argv[1];
+    if (fs.existsSync(p)) {
+      const s = fs.readFileSync(p, 'utf8');
+      const next = s.replace(/(shields\.io\/badge\/version-)[0-9]+\.[0-9]+\.[0-9]+/g, '\$1' + process.argv[2]);
+      if (next !== s) { fs.writeFileSync(p, next); console.log('updated'); }
+    }
+  " "$S_DIR/README.md" "$newver"
+  if [ -f "$S_DIR/README.md" ]; then Info "已同步 README 版本徽章为 $newver"; fi
+  # 同步 package-lock.json 根版本号
+  node -e "
+    const fs = require('fs');
+    const p = process.argv[1];
+    if (fs.existsSync(p)) {
+      const lock = JSON.parse(fs.readFileSync(p, 'utf8'));
+      lock.version = process.argv[2];
+      if (lock.packages && lock.packages['']) lock.packages[''].version = process.argv[2];
+      fs.writeFileSync(p, JSON.stringify(lock, null, 2) + '\n');
+    }
+  " "$S_DIR/package-lock.json" "$newver"
+  Info "已同步 package-lock.json 版本为 $newver"
   printf '\n%s\n- \n' "$newver" >> "$S_DIR/change_log.txt"
   Info "已在 change_log.txt 追加 $newver，请补充更新内容"
+  _elapsed $t_start
 }
 
 function cmd_build() {
+  local t_start=$(date +%s)
   require_modules
   local target
   target=$(target_name)
@@ -81,9 +159,28 @@ function cmd_build() {
       Info "构建完成：dist/linux-arm64-unpacked"
       ;;
   esac
+  _elapsed $t_start
+}
+
+function zip_pack() {
+  local zipfile="$1"
+  local workdir="$2"
+  local dirname="$3"
+  local za="$4"
+  local split="${5:-200m}"
+  rm -f "$zipfile" "$zipfile".[0-9][0-9][0-9]
+  if ! (cd "$workdir" && "$za" a -tzip -bso0 -bsp0 -v"$split" "$zipfile" "$dirname"); then
+    return 1
+  fi
+  # 兜底：仅一个分卷时重命名为普通 .zip（与 repo_viewer 一致）
+  if [ -f "$zipfile.001" ] && [ ! -f "$zipfile.002" ]; then
+    mv "$zipfile.001" "$zipfile" || return 1
+  fi
+  return 0
 }
 
 function cmd_pack() {
+  local t_start=$(date +%s)
   local target ver
   target=$(target_name)
   ver=$(pkg_version)
@@ -100,45 +197,160 @@ function cmd_pack() {
       local za="$S_DIR/node_modules/7zip-bin/win/x64/7za.exe"
       [ -f "$za" ] || { Error "缺少 7za：$za"; exit 1; }
       name="hterm-win32-x64-$ver"
-      rm -f "$dist/$name.zip"
+      rm -f "$dist"/hterm-win32-x64-*.zip "$dist"/hterm-win32-x64-*.zip.[0-9][0-9][0-9] "$dist"/hterm-win32-x64-*.tar.gz
       cp -r "$dist/win-unpacked" "$stage/$name"
       CheckOption "复制构建目录失败"
       local packed=0
       for _try in 1 2 3; do
-        rm -f "$dist/$name.zip"
-        if (cd "$stage" && "$za" a -tzip "$dist/$name.zip" "$name" -bso0 -bsp0); then packed=1; break; fi
+        if zip_pack "$dist/$name.zip" "$stage" "$name" "$za"; then packed=1; break; fi
         Info "压缩时有文件被占用（常见于安全软件扫描），2 秒后重试 ($_try/3)..."
         sleep 2
       done
-      if [ "$packed" -ne 1 ]; then rm -rf "$stage"; rm -f "$dist/$name.zip"; Error "压缩失败"; exit 1; fi
+      if [ "$packed" -ne 1 ]; then rm -rf "$stage"; rm -f "$dist/$name.zip" "$dist/$name.zip".[0-9][0-9][0-9]; Error "压缩失败"; exit 1; fi
       rm -rf "$stage" 2>/dev/null || Info "提示：临时目录 $stage 暂时被占用，可稍后手动删除"
       Info "打包完成：dist/$name.zip"
       ;;
     linux-arm64)
+      local za="$S_DIR/node_modules/7zip-bin/linux/arm64/7za"
+      [ -f "$za" ] || { Error "缺少 7za：$za"; exit 1; }
+      chmod +x "$za" 2>/dev/null || true
       name="hterm-linux-arm64-$ver"
-      rm -f "$dist/$name.tar.gz"
+      rm -f "$dist"/hterm-linux-arm64-*.zip "$dist"/hterm-linux-arm64-*.zip.[0-9][0-9][0-9] "$dist"/hterm-linux-arm64-*.tar.gz
       cp -r "$dist/linux-arm64-unpacked" "$stage/$name"
       CheckOption "复制构建目录失败"
-      tar -czf "$dist/$name.tar.gz" -C "$stage" "$name"
+      zip_pack "$dist/$name.zip" "$stage" "$name" "$za"
       CheckOption "压缩失败"
       rm -rf "$stage" 2>/dev/null || true
-      Info "打包完成：dist/$name.tar.gz"
+      Info "打包完成：dist/$name.zip"
+
+      # Linux 同时生成增量包（与 repo_viewer 一致）
+      cmd_incr
       ;;
   esac
+  _elapsed $t_start
+}
+
+function cmd_incr() {
+  _detect_platform
+
+  # 7za 由 electron-builder 依赖（7zip-bin）提供，所有平台统一使用，避免依赖系统 zip 命令
+  if [ ! -f "$ZA" ]; then
+    Error "未找到 7za（$ZA），请先执行 npm install"
+    exit 1
+  fi
+
+  local t_start=$(date +%s)
+  local label_flag="${1:-}"
+  local version
+  version=$(pkg_version)
+
+  cd "$S_DIR" || exit 1
+  if [ ! -d "./$dist_dir" ]; then
+    Error "构建目录不存在: ./$dist_dir，请先执行构建"
+    exit 1
+  fi
+  if [ -n "$label_flag" ]; then
+    _md5_label "./$dist_dir/" "$label_file"
+    CheckOption "生成标签文件失败"
+    Info "已生成标签文件: $label_file"
+    _elapsed $t_start
+    return 0
+  fi
+
+  # 首次没有标签文件时先生成标签作为基线，跳过本次增量包
+  if [ ! -f "$label_file" ]; then
+    Info "标签文件不存在，先生成标签文件: $label_file"
+    _md5_label "./$dist_dir/" "$label_file"
+    CheckOption "生成标签文件失败"
+    Info "已生成标签文件，本次跳过增量包"
+    _elapsed $t_start
+    return 0
+  fi
+
+  local new_md5
+  new_md5=$(find "./$dist_dir/" -type f -print0 | xargs -0 -r md5sum | sort)
+  local old_md5
+  old_md5=$(sort "$label_file")
+
+  if [ "$new_md5" == "$old_md5" ]; then
+    Info "文件未变化"
+    _elapsed $t_start
+    return 0
+  fi
+
+  local incr_dir="./dist/incr"
+  local diff_raw
+  diff_raw=$(diff <(echo "$new_md5") <(echo "$old_md5")) || true
+  local diff_files
+  diff_files=$(printf '%s\n' "$diff_raw" | grep "^< " | sed -r 's#.*\s\*?./dist#./dist#g' || true)
+  local deleted_files
+  deleted_files=$(printf '%s\n' "$diff_raw" | grep "^> " | sed -r 's#.*\s\*?./dist#./dist#g' || true)
+  local deleted_rel=""
+  while IFS= read -r file; do
+    [ -z "$file" ] && continue
+    deleted_rel+="${file#./$dist_dir/}"$'\n'
+  done <<< "$deleted_files"
+  Info "文件有变化:\n${diff_files:-（无新增或修改）}"
+  if [ -n "$deleted_rel" ]; then
+    Info "删除的文件:\n$deleted_rel"
+  fi
+
+  local incr_zip="dist/hterm.$version.$platform_suffix.incr.zip"
+
+  # 清理所有历史增量包及解包目录（用通配符，兼容版本号/平台后缀变化导致的残留）
+  rm -rf "$incr_dir" dist/hterm.*.incr.zip && mkdir -p "$incr_dir"
+  CheckOption "创建增量目录失败"
+
+  while IFS= read -r file; do
+    [ -z "$file" ] && continue
+    Info "处理文件: $file"
+    local rel_path=${file#./$dist_dir/}
+    local rel_dir
+    rel_dir=$(dirname "$rel_path")
+    mkdir -p "$incr_dir/$rel_dir"
+    CheckOption "创建增量目录失败"
+    cp "$file" "$incr_dir/$rel_path"
+    CheckOption "复制文件失败"
+  done <<< "$diff_files"
+
+  if [ -n "$deleted_rel" ]; then
+    # 增量 zip 无法表达删除操作，写入清单供更新端清理旧文件
+    printf '%s' "$deleted_rel" > "$incr_dir/hterm-deleted-files.txt"
+    CheckOption "写入删除清单失败"
+  fi
+
+  if [ -z "$diff_files" ] && [ -z "$deleted_rel" ]; then
+    Info "没有可打包的变更"
+    _elapsed $t_start
+    return 0
+  fi
+
+  Info "压缩增量文件到 $incr_zip"
+  "$ZA" a -tzip -bso0 -bsp0 "$incr_zip" "$incr_dir"/* >/dev/null
+  CheckOption "压缩 $incr_zip"
+  Info "增量包已生成：$incr_zip"
+  _elapsed $t_start
 }
 
 function cmd_clean() {
+  local t_start=$(date +%s)
   local dist="$S_DIR/dist"
-  rm -rf "$dist/win-unpacked" "$dist/linux-arm64-unpacked" "$dist/hterm-win32-x64-"* "$dist/hterm-linux-arm64-"* "$dist/.icon-ico" 2>/dev/null || true
+  rm -rf "$dist/win-unpacked" "$dist/linux-arm64-unpacked" "$dist/incr" "$dist/hterm-win32-x64-"* "$dist/hterm-linux-arm64-"* "$dist/hterm."*.incr.zip "$dist/.icon-ico" 2>/dev/null || true
   Info "已清理 dist 下的构建目录与压缩包"
+  _elapsed $t_start
 }
 
 function cmd_test() {
+  local t_start=$(date +%s)
   require_modules
   cd "$S_DIR" && npm test
+  local rc=$?
+  _elapsed $t_start
+  return $rc
 }
 
 function cmd_release() {
+  local t_start=$(date +%s)
   local version
   version=$(pkg_version)
   CheckOption "无法读取版本号"
@@ -222,11 +434,16 @@ function cmd_release() {
   fi
 
   Info "已推送 tag ${version}，请前往 GitHub Actions 查看构建和 Release 发布进度"
+  _elapsed $t_start
 }
 
 function cmd_icon() {
+  local t_start=$(date +%s)
   require_modules
   cd "$S_DIR" && npm run icon
+  local rc=$?
+  _elapsed $t_start
+  return $rc
 }
 
 function show_help() {
@@ -236,7 +453,9 @@ Usage: ./dev.sh <command>
 Commands:
   run         启动 Electron 开发模式（npm start）
   build       按当前平台构建目录版：Windows x64 或 Linux ARM64
-  pack        构建并打包：dist/hterm-win32-x64-<版本>.zip 或 hterm-linux-arm64-<版本>.tar.gz
+  pack        构建并打包：dist/hterm-win32-x64-<版本>.zip 或 hterm-linux-arm64-<版本>.zip（按 200m 分片）
+  incr        生成增量更新包（基于 dist.files.md5 对比）；Linux 执行 pack 时自动生成
+  incr label  仅生成 dist.files.md5 标签文件
   test        运行自动化测试（node --test）
   icon        从 res/icon.svg 重新生成 PNG/ICO 图标
   new         末位版本号 +1，并在 change_log.txt 追加记录
@@ -256,6 +475,7 @@ case "${1:-help}" in
   run) cmd_run ;;
   build) cmd_build ;;
   pack) cmd_pack ;;
+  incr) shift; cmd_incr "${1:-}" ;;
   test) cmd_test ;;
   icon) cmd_icon ;;
   new) shift; cmd_new "${1:-}" ;;

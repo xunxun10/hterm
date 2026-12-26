@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, dialog, Menu, shell, clipboard, safeStorage, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, shell, clipboard, safeStorage, nativeImage, screen } = require('electron');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -21,6 +21,7 @@ const { extractSshLinks } = require('./module/ssh_url');
 const { RemoteBridgeManager } = require('./module/remote_bridge');
 const rdpProxy = require('./module/rdp_proxy');
 const { RdpTrustStore } = require('./module/rdp_trust');
+const WindowState = require('./module/window_state');
 
 const APP_NAME = 'HTerm';
 const GITHUB_URL = 'https://github.com/xunxun10/hterm';
@@ -31,6 +32,7 @@ var lastDownloadDir = '';
 var minimalMode = false;
 var theme = 'dark';
 var sshProtocolEnabled = false;
+var windowStates = {};
 var pendingSshLinks = [];
 var rendererReady = false;
 var earlySshUrls = [];
@@ -68,7 +70,28 @@ function publicVaultStatus() {
 }
 
 function ensureUnlocked() {
-  if (!vault || vault.status().locked) throw new AppError('VAULT_LOCKED', '保险库已锁定，请先解锁');
+  if (!vault || vault.status().locked) throw new AppError('VAULT_LOCKED', '保险箱已锁定，请先解锁');
+}
+
+// 锁定保险箱时仅清理保险箱连接（及共用其密码的连接）对应的会话与传输
+function vaultConnectionIdSet() {
+  var ids = new Set();
+  if (!vault) return ids;
+  try {
+    vault.listConnections().forEach(function (c) {
+      if (c && c.requiresVault) ids.add(c.id);
+    });
+  } catch (e) {}
+  return ids;
+}
+
+function cleanupForVaultLock() {
+  var ids = vaultConnectionIdSet();
+  if (!ids.size) return;
+  if (transfers) transfers.cancelByConnectionIds(ids);
+  closeRdpSessionsForConnections(ids);
+  closeVncWindowsForConnections(ids);
+  if (sessions) sessions.disconnectByConnectionIds(ids);
 }
 
 function wrap(name, fn) {
@@ -100,7 +123,7 @@ function parseJumpArg(v) {
   return { sessionId: sessionId, connectionId: connectionId, host: host, port: port, username: username };
 }
 
-// ==================== 界面偏好（上次下载目录） ====================
+// ==================== 界面偏好（上次下载目录、窗口大小） ====================
 
 function uiStatePath() {
   return path.join(localDataDir, 'ui-state.json');
@@ -111,6 +134,7 @@ function loadUiState() {
   minimalMode = false;
   theme = 'dark';
   sshProtocolEnabled = false;
+  windowStates = {};
   try {
     var data = JSON.parse(fs.readFileSync(uiStatePath(), 'utf8'));
     if (data && typeof data.lastDownloadDir === 'string' && data.lastDownloadDir.trim()) {
@@ -119,6 +143,12 @@ function loadUiState() {
     if (data && data.minimalMode === true) minimalMode = true;
     if (data && data.theme === 'light') theme = 'light';
     if (data && data.sshProtocol === true) sshProtocolEnabled = true;
+    if (data && data.windowStates && typeof data.windowStates === 'object') {
+      ['main', 'vnc', 'rdp'].forEach(function (key) {
+        var state = WindowState.normalize(data.windowStates[key]);
+        if (state) windowStates[key] = state;
+      });
+    }
   } catch (e) {}
 }
 
@@ -128,11 +158,67 @@ function saveUiState() {
       lastDownloadDir: lastDownloadDir,
       minimalMode: !!minimalMode,
       theme: theme,
-      sshProtocol: !!sshProtocolEnabled
+      sshProtocol: !!sshProtocolEnabled,
+      windowStates: windowStates
     }, null, 2), { encoding: 'utf8', mode: 0o600 });
   } catch (e) {
     MyLog.warn('save ui state failed', { error: e && e.message });
   }
+}
+
+function resolveSavedWindowState(key, minWidth, minHeight) {
+  var saved = windowStates[key];
+  if (!saved) return null;
+  var displays = [];
+  try { displays = screen.getAllDisplays(); } catch (e) {}
+  var bounds = WindowState.clamp(saved, displays, { minWidth: minWidth, minHeight: minHeight });
+  if (!bounds) return null;
+  return { bounds: bounds, maximized: saved.maximized === true };
+}
+
+function captureWindowState(win, key) {
+  if (!win || win.isDestroyed()) return false;
+  var bounds;
+  try {
+    bounds = win.getNormalBounds();
+  } catch (e) {
+    try { bounds = win.getBounds(); } catch (err) { return false; }
+  }
+  var state = WindowState.normalize({
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
+    maximized: win.isMaximized()
+  });
+  if (!state) return false;
+  windowStates[key] = state;
+  return true;
+}
+
+function trackWindowState(win, key) {
+  var timer = null;
+  function saveNow() {
+    if (timer) { clearTimeout(timer); timer = null; }
+    captureWindowState(win, key);
+    saveUiState();
+  }
+  function schedule() {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(function () {
+      timer = null;
+      captureWindowState(win, key);
+      saveUiState();
+    }, 400);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  }
+  ['resize', 'move', 'maximize', 'unmaximize'].forEach(function (evt) {
+    win.on(evt, schedule);
+  });
+  win.on('close', saveNow);
+  win.on('closed', function () {
+    if (timer) { clearTimeout(timer); timer = null; }
+  });
 }
 
 // ==================== ssh:// 协议唤起 ====================
@@ -256,7 +342,7 @@ wrap('ui:set-theme', async function (p) {
   return { theme: theme };
 });
 
-// ==================== 保险库 ====================
+// ==================== 保险箱 ====================
 
 wrap('app:info', async function () {
   return {
@@ -292,12 +378,9 @@ wrap('vault:unlock-auto', async function () {
 
 wrap('vault:lock', async function () {
   ensureVault();
-  if (transfers) transfers.cancelAll();
-  closeAllRdpSessions();
-  closeAllVncWindows();
-  if (remoteBridges) remoteBridges.closeAll();
-  if (sessions) sessions.disconnectAll();
-  return vault.lock();
+  var status = vault.lockVault();
+  cleanupForVaultLock();
+  return status;
 });
 
 wrap('vault:set-master', async function (p) {
@@ -311,7 +394,7 @@ wrap('vault:remove-master', async function (p) {
 });
 
 function ensureVault() {
-  if (!vault) throw new AppError('NOT_READY', '保险库尚未初始化');
+  if (!vault) throw new AppError('NOT_READY', '保险箱尚未初始化');
 }
 
 // ==================== 连接配置 ====================
@@ -338,6 +421,12 @@ wrap('connections:delete-many', async function (p) {
   if (!ids.length) throw new AppError('INVALID_ARGUMENT', '请选择要删除的连接');
   if (ids.length > 10000) throw new AppError('INVALID_ARGUMENT', '一次删除的连接数量过多');
   return vault.deleteConnections(ids.map(function (id) { return stringArg(id, '连接 ID'); }));
+});
+
+wrap('connections:rename-group', async function (p) {
+  ensureUnlocked();
+  if (!p || typeof p !== 'object') throw new AppError('INVALID_ARGUMENT', '参数错误');
+  return vault.renameGroup(stringArg(p.from, '原分组', 1024), stringArg(p.to, '新分组', 1024));
 });
 
 wrap('connections:expand-hosts', async function (p) {
@@ -509,13 +598,32 @@ function vncSessionForSender(event) {
   return found;
 }
 
-function closeAllVncWindows() {
-  var list = Array.from(vncSessions.values());
-  vncSessions.clear();
+function closeVncSessionsMatching(predicate) {
+  var list = [];
+  vncSessions.forEach(function (s, id) {
+    if (predicate(s)) {
+      list.push(s);
+      vncSessions.delete(id);
+    }
+  });
+  var changed = false;
   list.forEach(function (s) {
+    try {
+      if (captureWindowState(s.window, 'vnc')) changed = true;
+    } catch (e) {}
     try { if (s.bridgeSessionId && remoteBridges) remoteBridges.closeSession(s.bridgeSessionId); } catch (e) {}
     try { if (s.window && !s.window.isDestroyed()) s.window.destroy(); } catch (e) {}
   });
+  if (changed) saveUiState();
+}
+
+function closeAllVncWindows() {
+  closeVncSessionsMatching(function () { return true; });
+}
+
+function closeVncWindowsForConnections(ids) {
+  if (!ids || !ids.size) return;
+  closeVncSessionsMatching(function (s) { return !!(s && s.connectionId && ids.has(s.connectionId)); });
 }
 
 function vncWindowConfig(session) {
@@ -560,9 +668,10 @@ wrap('remote:vnc-open', async function (p) {
   else if (conn.secret && typeof conn.secret.password === 'string') password = conn.secret.password;
   var opened = await remoteBridges.openVnc({ host: host, port: port });
   var sessionId = crypto.randomUUID();
-  var win = new BrowserWindow({
-    width: 1000,
-    height: 720,
+  var saved = resolveSavedWindowState('vnc', 640, 480);
+  var winOptions = {
+    width: saved ? saved.bounds.width : 1000,
+    height: saved ? saved.bounds.height : 720,
     minWidth: 640,
     minHeight: 480,
     title: 'VNC - ' + (profile.name || ((profile.username ? profile.username + '@' : '') + host)),
@@ -577,7 +686,13 @@ wrap('remote:vnc-open', async function (p) {
       sandbox: true,
       spellcheck: false
     }
-  });
+  };
+  if (saved) {
+    winOptions.x = saved.bounds.x;
+    winOptions.y = saved.bounds.y;
+  }
+  var win = new BrowserWindow(winOptions);
+  trackWindowState(win, 'vnc');
   var session = {
     id: sessionId,
     connectionId: connId,
@@ -600,7 +715,13 @@ wrap('remote:vnc-open', async function (p) {
     try { if (current.bridgeSessionId && remoteBridges) remoteBridges.closeSession(current.bridgeSessionId); } catch (e) {}
   }
   win.on('closed', cleanup);
-  win.once('ready-to-show', function () { try { if (!win.isDestroyed()) win.show(); } catch (e) {} });
+  win.once('ready-to-show', function () {
+    try {
+      if (win.isDestroyed()) return;
+      if (saved && saved.maximized) win.maximize();
+      win.show();
+    } catch (e) {}
+  });
   win.webContents.on('will-navigate', function (e) { e.preventDefault(); });
   win.webContents.setWindowOpenHandler(function () { return { action: 'deny' }; });
   win.webContents.on('before-input-event', function (event, input) {
@@ -681,13 +802,32 @@ function rdpCertDetails(info, previousFingerprint) {
   };
 }
 
-function closeAllRdpSessions() {
-  var list = Array.from(rdpSessions.values());
-  rdpSessions.clear();
+function closeRdpSessionsMatching(predicate) {
+  var list = [];
+  rdpSessions.forEach(function (s, id) {
+    if (predicate(s)) {
+      list.push(s);
+      rdpSessions.delete(id);
+    }
+  });
+  var changed = false;
   list.forEach(function (s) {
+    try {
+      if (captureWindowState(s.window, 'rdp')) changed = true;
+    } catch (e) {}
     try { if (s.proxy) s.proxy.close(); } catch (e) {}
     try { if (s.window && !s.window.isDestroyed()) s.window.destroy(); } catch (e) {}
   });
+  if (changed) saveUiState();
+}
+
+function closeAllRdpSessions() {
+  closeRdpSessionsMatching(function () { return true; });
+}
+
+function closeRdpSessionsForConnections(ids) {
+  if (!ids || !ids.size) return;
+  closeRdpSessionsMatching(function (s) { return !!(s && s.connectionId && ids.has(s.connectionId)); });
 }
 
 function cleanupRdpTempFiles() {
@@ -822,9 +962,10 @@ wrap('remote:rdp-open', async function (p) {
     host: host,
     port: port
   };
-  var win = new BrowserWindow({
-    width: 1280,
-    height: 820,
+  var saved = resolveSavedWindowState('rdp', 800, 600);
+  var winOptions = {
+    width: saved ? saved.bounds.width : 1280,
+    height: saved ? saved.bounds.height : 820,
     minWidth: 800,
     minHeight: 600,
     title: '远程桌面 - ' + (profile.name || (username + '@' + host)),
@@ -839,7 +980,13 @@ wrap('remote:rdp-open', async function (p) {
       sandbox: true,
       spellcheck: false
     }
-  });
+  };
+  if (saved) {
+    winOptions.x = saved.bounds.x;
+    winOptions.y = saved.bounds.y;
+  }
+  var win = new BrowserWindow(winOptions);
+  trackWindowState(win, 'rdp');
   var session = { id: sessionId, connectionId: connId, window: win, proxy: proxy, config: config };
   rdpSessions.set(sessionId, session);
   function cleanup() {
@@ -849,7 +996,13 @@ wrap('remote:rdp-open', async function (p) {
     try { current.proxy.close(); } catch (e) {}
   }
   win.on('closed', cleanup);
-  win.once('ready-to-show', function () { try { if (!win.isDestroyed()) win.show(); } catch (e) {} });
+  win.once('ready-to-show', function () {
+    try {
+      if (win.isDestroyed()) return;
+      if (saved && saved.maximized) win.maximize();
+      win.show();
+    } catch (e) {}
+  });
   win.webContents.on('will-navigate', function (e) { e.preventDefault(); });
   win.webContents.setWindowOpenHandler(function () { return { action: 'deny' }; });
   win.webContents.on('before-input-event', function (event, input) {
@@ -1046,7 +1199,14 @@ function createMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-async function initBackend() {
+// 保险库初始化与窗口创建并行；依赖保险库的 IPC 调用会等待该 Promise
+var vaultReady = null;
+var PRE_VAULT_CHANNELS = {
+  'app:info': true, 'local:shortcuts': true, 'ui:get': true,
+  'ui:set-minimal': true, 'ui:set-theme': true, 'ssh:take-pending': true
+};
+
+function initBackend() {
   localDataDir = process.env.HTERM_DATA_DIR || path.join(app.getPath('userData'), 'hterm.local');
   logDir = path.join(localDataDir, 'logs');
   fs.mkdirSync(localDataDir, { recursive: true, mode: 0o700 });
@@ -1056,23 +1216,36 @@ async function initBackend() {
   knownHosts = new KnownHosts();
   remoteBridges = new RemoteBridgeManager();
   rdpTrust = new RdpTrustStore(path.join(localDataDir, 'rdp_known_hosts.json'));
-  vault = new Vault({ file: path.join(localDataDir, 'vault.json'), safeStorage: safeStorage, platform: process.platform });
+  vault = new Vault({
+    file: path.join(localDataDir, 'vault.json'),
+    safeStorage: safeStorage,
+    platform: process.platform,
+    // 主密码模式解锁 12 小时后自动锁定：断开终端/远程桌面/传输并通知渲染进程
+    onAutoLock: function (status) {
+      cleanupForVaultLock();
+      MyLog.info('vault auto locked: master password session timeout');
+      sendEvent('vault:auto-locked', status);
+    }
+  });
   sessions = new SshSessionManager({ vault: vault, knownHosts: knownHosts, emit: sendEvent });
   transfers = new TransferQueue({ sessions: sessions, emit: sendEvent });
-  try {
-    await vault.init();
-  } catch (e) {
+  // 延后到下一微任务开始初始化，让窗口创建与页面加载先启动
+  vaultReady = Promise.resolve().then(function () {
+    return vault.init();
+  }).catch(function (e) {
     MyLog.error('vault init failed', e);
-    // 保险库损坏时仍启动界面，由解锁窗口提示重置
-  }
+    // 保险箱损坏时仍启动界面，由解锁窗口提示重置
+  });
+  return vaultReady;
 }
 
 async function createWindow() {
   rendererReady = false;
   var icon = resolveWindowIcon();
-  mainWindow = new BrowserWindow({
-    width: 1360,
-    height: 860,
+  var saved = resolveSavedWindowState('main', 1040, 660);
+  var winOptions = {
+    width: saved ? saved.bounds.width : 1360,
+    height: saved ? saved.bounds.height : 860,
     minWidth: 1040,
     minHeight: 660,
     backgroundColor: theme === 'light' ? '#f2f6fb' : '#0b1220',
@@ -1087,8 +1260,18 @@ async function createWindow() {
       sandbox: true,
       spellcheck: false
     }
+  };
+  if (saved) {
+    winOptions.x = saved.bounds.x;
+    winOptions.y = saved.bounds.y;
+  }
+  mainWindow = new BrowserWindow(winOptions);
+  trackWindowState(mainWindow, 'main');
+  mainWindow.once('ready-to-show', function () {
+    if (!mainWindow) return;
+    if (saved && saved.maximized) { try { mainWindow.maximize(); } catch (e) {} }
+    mainWindow.show();
   });
-  mainWindow.once('ready-to-show', function () { if (mainWindow) mainWindow.show(); });
   mainWindow.on('close', function (e) {
     if (isQuitting || confirmedQuit) return;
     if (transfers && transfers.hasActive()) {
@@ -1131,6 +1314,7 @@ ipcMain.handle('hterm:invoke', async function (event, msg) {
     if (!msg || typeof msg.channel !== 'string' || !Object.prototype.hasOwnProperty.call(handlers, msg.channel)) {
       throw new AppError('UNKNOWN_CHANNEL', '未知的接口调用');
     }
+    if (vaultReady && !PRE_VAULT_CHANNELS[msg.channel]) await vaultReady;
     var data = await handlers[msg.channel](msg.payload || {}, event);
     return { ok: true, data: data === undefined ? null : data };
   } catch (e) {
@@ -1142,7 +1326,8 @@ ipcMain.handle('hterm:invoke', async function (event, msg) {
 });
 
 app.whenReady().then(async function () {
-  await initBackend();
+  // 保险库初始化与窗口创建并行，缩短首屏时间
+  initBackend();
   // 仅在用户点击“注册”时才写入系统协议注册表，启动时不自动注册
   if (earlySshUrls.length) { collectSshLinks(earlySshUrls); earlySshUrls = []; }
   collectSshLinks(initialArgv);

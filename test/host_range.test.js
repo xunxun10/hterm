@@ -118,11 +118,11 @@ test('host range: 批量删除连接并清理凭据与共用密码引用', async
   var web1After = left.find(function (c) { return c.id === web1.id; });
   assert.equal(web1After.passwordFrom, '');
   assert.equal(web1After.hasPassword, false);
-  assert.equal(v.payload.secrets[base.id], undefined);
-  assert.equal(v.payload.secrets[web2.id], undefined);
+  assert.equal(v.normalPayload.secrets[base.id], undefined);
+  assert.equal(v.normalPayload.secrets[web2.id], undefined);
   assert.equal(v.getConnectionForConnect(other.id).secret.passphrase, 'pp');
 
-  // 重新打开保险库后删除结果与清理结果保持不变
+  // 重新打开保险箱后删除结果与清理结果保持不变
   var env2 = await newVault(env.dir);
   assert.deepEqual(env2.v.listConnections().map(function (c) { return c.name; }).sort(), ['other', 'web1']);
   var web1Reloaded = env2.v.listConnections().find(function (c) { return c.name === 'web1'; });

@@ -754,6 +754,18 @@ class TransferQueue {
     }
   }
 
+  cancelByConnectionIds(connectionIds) {
+    var set = connectionIds instanceof Set ? connectionIds : new Set(connectionIds || []);
+    if (!set.size) return;
+    var ids = Array.from(this.jobs.keys());
+    for (var i = 0; i < ids.length; i++) {
+      var j = this.jobs.get(ids[i]);
+      if (j && set.has(j.connectionId) && ['queued', 'connecting', 'scanning', 'conflict', 'running'].indexOf(j.status) >= 0) {
+        try { this.cancel(ids[i]); } catch (e) {}
+      }
+    }
+  }
+
   clearFinished() {
     var removed = [];
     var self = this;

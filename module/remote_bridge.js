@@ -3,7 +3,6 @@
 const net = require('net');
 const http = require('http');
 const crypto = require('crypto');
-const { WebSocketServer } = require('ws');
 const { AppError } = require('../util/errors');
 
 function closeQuietly(target) {
@@ -78,6 +77,8 @@ class RemoteBridgeManager {
     };
     var self = this;
 
+    // 按需加载 ws，避免未使用 VNC/RDP 时启动阶段加载
+    var WebSocketServer = require('ws').WebSocketServer;
     var wss = new WebSocketServer({
       noServer: true,
       handleProtocols: function (protocols) {

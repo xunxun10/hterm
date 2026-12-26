@@ -52,7 +52,7 @@ test('vault: 自动解锁、加密保存凭据、启动解密', async function (
   assert.equal(saved.password, undefined);
 
   var raw = fs.readFileSync(path.join(dir, 'vault.json'), 'utf8');
-  assert.equal(raw.includes('super-secret-password'), false, '明文密码不能出现在保险库文件中');
+  assert.equal(raw.includes('super-secret-password'), false, '明文密码不能出现在保险箱文件中');
   assert.equal(raw.includes('10.0.0.5'), false, '连接信息应保存在加密载荷中');
 
   // 重新启动：自动解锁并解密
@@ -68,32 +68,42 @@ test('vault: 自动解锁、加密保存凭据、启动解密', async function (
   assert.equal(conn.profile.port, 2222);
 });
 
-test('vault: 设主密码后必须输入主密码，锁定后不能自动解锁', async function () {
+test('vault: 设主密码后仅保险箱连接需要主密码，启动时按需解锁', async function () {
   var dir = tmpDir();
   var v = newVault(dir);
   await v.init();
-  var c = v.upsertConnection({ host: 'example.com', username: 'alice', authType: 'password' }, { password: 'pw1' });
-  await assert.rejects(v.setMasterPassword('', 'short'), /至少需要 8/);
+  var normal = v.upsertConnection({ name: 'normal', host: 'normal.example.com', username: 'alice', authType: 'password' }, { password: 'normal-pw' });
+  var vaulted = v.upsertConnection({ name: 'vaulted', host: 'vault.example.com', username: 'bob', authType: 'password', inVault: true }, { password: 'vault-pw' });
+  assert.equal(normal.inVault, false);
+  assert.equal(normal.requiresVault, false);
+  assert.equal(vaulted.inVault, true);
+  assert.equal(vaulted.requiresVault, true);
 
+  await assert.rejects(v.setMasterPassword('', 'short'), /至少需要 8/);
   var st = await v.setMasterPassword('', 'correct horse battery');
   assert.equal(st.hasMaster, true);
   assert.equal(st.unlockMode, 'master');
-  assert.deepEqual(Object.keys(v._readFile().wraps), ['master']);
+  assert.equal(st.vaultLocked, false);
+  var doc = v._readFile();
+  assert.deepEqual(Object.keys(doc.normal.wraps), ['auto']);
+  assert.deepEqual(Object.keys(doc.vault.wraps), ['master']);
 
-  // 重启
+  // 重启：普通区自动解锁，保险箱保持锁定
   var v2 = newVault(dir);
   var s2 = await v2.init();
-  assert.equal(s2.locked, true);
+  assert.equal(s2.locked, false);
+  assert.equal(s2.vaultLocked, true);
   assert.equal(s2.hasMaster, true);
   assert.equal(s2.canAutoUnlock, false);
-  var autoOk = await v2.unlockAuto();
-  assert.equal(autoOk, false);
-  assert.throws(function () { v2.listConnections(); }, /锁定/);
+  assert.equal(await v2.unlockAuto(), false);
+  assert.equal(v2.listConnections().length, 2);
+  assert.equal(v2.getConnectionForConnect(normal.id).secret.password, 'normal-pw');
+  assert.throws(function () { v2.getConnectionForConnect(vaulted.id); }, /保险箱已锁定/);
 
   await assert.rejects(v2.unlockWithMaster('wrong password'), /主密码不正确/);
   var s3 = await v2.unlockWithMaster('correct horse battery');
-  assert.equal(s3.locked, false);
-  assert.equal(v2.getConnectionForConnect(c.id).secret.password, 'pw1');
+  assert.equal(s3.vaultLocked, false);
+  assert.equal(v2.getConnectionForConnect(vaulted.id).secret.password, 'vault-pw');
 
   // 修改主密码
   await assert.rejects(v2.setMasterPassword('wrong', 'another password'), /当前主密码不正确/);
@@ -101,77 +111,109 @@ test('vault: 设主密码后必须输入主密码，锁定后不能自动解锁'
   v2.lock();
 
   var v3 = newVault(dir);
-  assert.equal((await v3.init()).locked, true);
+  var s4 = await v3.init();
+  assert.equal(s4.locked, false);
+  assert.equal(s4.vaultLocked, true);
   await assert.rejects(v3.unlockWithMaster('correct horse battery'), /主密码不正确/);
   await v3.unlockWithMaster('another password');
-  assert.equal(v3.listConnections().length, 1);
+  assert.equal(v3.listConnections().length, 2);
+  assert.equal(v3.getConnectionForConnect(vaulted.id).secret.password, 'vault-pw');
+  assert.equal(v3.getConnectionForConnect(normal.id).secret.password, 'normal-pw');
 });
 
-test('vault: 设置主密码后移除旧自动解锁备份并轮换 DEK', async function () {
+test('vault: 设置主密码后轮换保险箱 DEK 且不误删 .bak 备份', async function () {
   var dir = tmpDir();
   var v = newVault(dir);
   await v.init();
-  var c = v.upsertConnection({ host: 'h', username: 'u', authType: 'password' }, { password: 'pw-before-master' });
+  var c = v.upsertConnection({ host: 'h', username: 'u', authType: 'password', inVault: true }, { password: 'pw-before-master' });
   var file = path.join(dir, 'vault.json');
-  var oldDek = Buffer.from(v.dek);
-  assert.equal(fs.existsSync(file + '.bak'), true);
-  var legacyAutoBackup = fs.readFileSync(file + '.bak', 'utf8');
+  var oldDek = Buffer.from(v.vaultDek);
+  assert.equal(fs.existsSync(file + '.bak'), false, '正常保存后不保留旧备份');
+  var legacyAutoBackup = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file + '.bak', legacyAutoBackup);
 
   await v.setMasterPassword('', 'master-pass-1');
-  assert.equal(fs.existsSync(file + '.bak'), false, '设置主密码后不能保留可自动解锁的旧备份');
+  assert.equal(fs.existsSync(file + '.bak'), true, '不应自动删除用户创建的 .bak 备份');
+  assert.equal(fs.readFileSync(file + '.bak', 'utf8'), legacyAutoBackup);
   var doc = JSON.parse(fs.readFileSync(file, 'utf8'));
-  assert.deepEqual(Object.keys(doc.wraps), ['master']);
+  assert.deepEqual(Object.keys(doc.normal.wraps), ['auto']);
+  assert.deepEqual(Object.keys(doc.vault.wraps), ['master']);
   assert.equal(fs.readFileSync(file, 'utf8').includes('pw-before-master'), false);
-  // 旧 DEK 无法解密新载荷
-  assert.throws(function () { core.decryptPayload(oldDek, doc.payload); });
+  // 旧保险箱 DEK 无法解密新载荷
+  assert.throws(function () { core.decryptPayload(oldDek, doc.vault.payload); });
+  // 普通区载荷不包含保险箱密码
+  var normalPayload = core.decryptPayload(v.normalDek, doc.normal.payload);
+  assert.deepEqual(normalPayload.secrets, {});
 
-  // 模拟旧版本残留的自动解锁备份：启动时应清理
-  fs.writeFileSync(file + '.bak', legacyAutoBackup);
+  // 重启时同样不删除用户备份
   v.lock();
   var v2 = newVault(dir);
   var s2 = await v2.init();
-  assert.equal(s2.locked, true);
-  assert.equal(fs.existsSync(file + '.bak'), false, '启动时应清理残留的自动解锁备份');
+  assert.equal(s2.locked, false);
+  assert.equal(s2.vaultLocked, true);
+  assert.equal(fs.existsSync(file + '.bak'), true, '启动时不应自动删除用户备份');
+  assert.equal(fs.readFileSync(file + '.bak', 'utf8'), legacyAutoBackup);
   assert.equal(await v2.unlockAuto(), false);
   await v2.unlockWithMaster('master-pass-1');
   assert.equal(v2.getConnectionForConnect(c.id).secret.password, 'pw-before-master');
 
-  // 普通保存生成的 .bak 同样是加密载荷
+  // 普通保存也不改动已有 .bak 备份，且当前文件不包含明文密码
   v2.upsertConnection({ host: 'h2', username: 'u2', authType: 'password' }, { password: 'second-secret' });
   assert.equal(fs.existsSync(file + '.bak'), true);
-  var bakRaw = fs.readFileSync(file + '.bak', 'utf8');
-  assert.equal(bakRaw.includes('pw-before-master'), false);
-  assert.equal(bakRaw.includes('second-secret'), false);
+  assert.equal(fs.readFileSync(file + '.bak', 'utf8'), legacyAutoBackup);
+  assert.equal(fs.readFileSync(file, 'utf8').includes('second-secret'), false);
 });
 
-test('vault: 修改或移除主密码会轮换 DEK 且不保留旧包装备份', async function () {
+test('vault: 自动解锁模式下保存不生成 .bak 且不误删用户备份', async function () {
   var dir = tmpDir();
   var file = path.join(dir, 'vault.json');
   var v = newVault(dir);
   await v.init();
-  v.upsertConnection({ host: 'h', username: 'u', authType: 'password' }, { password: 'secret' });
+  assert.equal(fs.existsSync(file + '.bak'), false);
+  v.upsertConnection({ host: 'h', username: 'u', authType: 'password' }, { password: 'secret-1' });
+  assert.equal(fs.existsSync(file + '.bak'), false, '保存成功后不应保留 .bak');
+
+  // 用户自行创建的备份应原样保留
+  var userBackup = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file + '.bak', userBackup);
+  var v2 = newVault(dir);
+  await v2.init();
+  assert.equal(fs.existsSync(file + '.bak'), true, '启动时不应误删用户备份');
+  assert.equal(fs.readFileSync(file + '.bak', 'utf8'), userBackup);
+  assert.equal(v2.getConnectionForConnect(v2.listConnections()[0].id).secret.password, 'secret-1');
+});
+
+test('vault: 修改或移除主密码会轮换保险箱 DEK 且不保留旧包装备份', async function () {
+  var dir = tmpDir();
+  var file = path.join(dir, 'vault.json');
+  var v = newVault(dir);
+  await v.init();
+  v.upsertConnection({ host: 'h', username: 'u', authType: 'password', inVault: true }, { password: 'secret' });
   await v.setMasterPassword('', 'master-pass-1');
 
-  var dek1 = Buffer.from(v.dek);
+  var dek1 = Buffer.from(v.vaultDek);
   await v.setMasterPassword('master-pass-1', 'master-pass-2');
-  assert.equal(v.dek.equals(dek1), false);
+  assert.equal(v.vaultDek.equals(dek1), false);
   var doc2 = JSON.parse(fs.readFileSync(file, 'utf8'));
-  assert.throws(function () { core.decryptPayload(dek1, doc2.payload); });
+  assert.throws(function () { core.decryptPayload(dek1, doc2.vault.payload); });
   assert.equal(fs.existsSync(file + '.bak'), false);
 
-  var dek2 = Buffer.from(v.dek);
+  var dek2 = Buffer.from(v.vaultDek);
   var st = await v.removeMasterPassword('master-pass-2');
   assert.equal(st.hasMaster, false);
-  assert.equal(v.dek.equals(dek2), false);
+  assert.equal(st.vaultLocked, false);
+  assert.equal(v.vaultDek.equals(dek2), false);
   var doc3 = JSON.parse(fs.readFileSync(file, 'utf8'));
-  assert.throws(function () { core.decryptPayload(dek2, doc3.payload); });
+  assert.throws(function () { core.decryptPayload(dek2, doc3.vault.payload); });
   assert.equal(fs.existsSync(file + '.bak'), false);
-  assert.deepEqual(Object.keys(doc3.wraps), ['auto']);
+  assert.deepEqual(Object.keys(doc3.vault.wraps), ['auto']);
+  assert.deepEqual(Object.keys(doc3.normal.wraps), ['auto']);
 
   v.lock();
   var v2 = newVault(dir);
   var s2 = await v2.init();
   assert.equal(s2.locked, false);
+  assert.equal(s2.vaultLocked, false);
   assert.equal(v2.getConnectionForConnect(v2.listConnections()[0].id).secret.password, 'secret');
 });
 
@@ -230,7 +272,7 @@ test('vault: 无系统安全存储时回退设备绑定，设备变化后自动�
   var v2 = newVault(dir, { safeStorage: fakeSafeStorage(false), getMaterial: function () { return material; } });
   var s2 = await v2.init();
   assert.equal(s2.locked, false);
-  assert.equal(v2.unlockMode, 'device');
+  assert.equal(v2.status().unlockMode, 'device');
   assert.equal(v2.listConnections().length, 1);
 
   v2.lock();
@@ -275,24 +317,26 @@ test('vault: 单连接保存支持共用其他主机密码并拒绝无效来源'
   }, /循环引用/);
 });
 
-test('vault: 锁定后错误主密码被拒绝且保持锁定，不提供重置接口', async function () {
+test('vault: 锁定保险箱后错误主密码被拒绝且不提供重置接口', async function () {
   var dir = tmpDir();
   var v = newVault(dir);
   await v.init();
-  v.upsertConnection({ host: 'h', username: 'u', authType: 'password' }, { password: 'p' });
+  var c = v.upsertConnection({ host: 'h', username: 'u', authType: 'password', inVault: true }, { password: 'p' });
   await v.setMasterPassword('', 'master-pass-1');
   v.lock();
   var v2 = newVault(dir);
   await v2.init();
   await assert.rejects(v2.unlockWithMaster('totally-wrong'), /主密码不正确/);
   var st = await v2.status();
-  assert.equal(st.locked, true);
+  assert.equal(st.locked, false);
+  assert.equal(st.vaultLocked, true);
   assert.equal(st.canReset, undefined);
   assert.equal(typeof v2.reset, 'undefined');
-  assert.throws(function () { v2.listConnections(); }, /保险库已锁定/);
+  assert.equal(v2.listConnections().length, 1);
+  assert.throws(function () { v2.getConnectionForConnect(c.id); }, /保险箱已锁定/);
 });
 
-test('vault: 载荷被篡改时 GCM 校验失败', async function () {
+test('vault: 保险箱载荷被篡改时 GCM 校验失败', async function () {
   var dir = tmpDir();
   var v = newVault(dir);
   await v.init();
@@ -300,12 +344,14 @@ test('vault: 载荷被篡改时 GCM 校验失败', async function () {
   v.lock();
   var file = path.join(dir, 'vault.json');
   var doc = JSON.parse(fs.readFileSync(file, 'utf8'));
-  var buf = Buffer.from(doc.payload.data, 'base64');
+  var buf = Buffer.from(doc.vault.payload.data, 'base64');
   buf[0] = buf[0] ^ 0xff;
-  doc.payload.data = buf.toString('base64');
+  doc.vault.payload.data = buf.toString('base64');
   fs.writeFileSync(file, JSON.stringify(doc));
   var v2 = newVault(dir);
-  await v2.init();
+  var st = await v2.init();
+  assert.equal(st.locked, false);
+  assert.equal(st.vaultLocked, true);
   await assert.rejects(v2.unlockWithMaster('master-pass-1'), /解密失败/);
 });
 
@@ -348,4 +394,208 @@ test('vault: 按主机/端口/用户名匹配已保存连接以复用嵌套 SSH 
   // 大小写与方括号归一化
   var upper = v.matchConnectionForTarget(' 10.0.0.5 ', '22', 'root');
   assert.equal(upper.profile.id, bRoot.id);
+});
+
+test('vault: 普通区与保险箱分离，锁定保险箱不影响普通连接与普通保存', async function () {
+  var dir = tmpDir();
+  var v = newVault(dir);
+  await v.init();
+  var normal = v.upsertConnection({ name: 'normal', host: '10.0.0.1', username: 'root', authType: 'password' }, { password: 'normal-pw' });
+  var vaulted = v.upsertConnection({ name: 'vaulted', host: '10.0.0.2', username: 'root', authType: 'password', inVault: true }, { password: 'vault-pw' });
+  await v.setMasterPassword('', 'master-pass-1');
+
+  v.lockVault();
+  var st = v.status();
+  assert.equal(st.locked, false);
+  assert.equal(st.vaultLocked, true);
+  assert.equal(v.getConnectionForConnect(normal.id).secret.password, 'normal-pw');
+  assert.throws(function () { v.getConnectionForConnect(vaulted.id); }, /保险箱已锁定/);
+  // 保险箱锁定时仍可见连接列表元数据与锁标记
+  var listed = v.listConnections();
+  assert.equal(listed.length, 2);
+  var listedVault = listed.find(function (c) { return c.id === vaulted.id; });
+  assert.equal(listedVault.inVault, true);
+  assert.equal(listedVault.requiresVault, true);
+  assert.equal(listedVault.hasPassword, false);
+
+  // 保险箱锁定时修改普通连接：写文件保留原加密保险箱
+  var edited = v.upsertConnection({ id: normal.id, name: 'normal-2', host: '10.0.0.1', username: 'root', authType: 'password', inVault: false }, {});
+  assert.equal(edited.name, 'normal-2');
+  assert.equal(v.status().vaultLocked, true);
+
+  // 重新加载后保险箱仍然可解锁，且密码未丢失
+  var v2 = newVault(dir);
+  var s2 = await v2.init();
+  assert.equal(s2.vaultLocked, true);
+  assert.equal(v2.listConnections().find(function (c) { return c.id === normal.id; }).name, 'normal-2');
+  await v2.unlockWithMaster('master-pass-1');
+  assert.equal(v2.getConnectionForConnect(vaulted.id).secret.password, 'vault-pw');
+
+  // 删除保险箱连接需先解锁；普通连接可直接删除
+  v2.lockVault();
+  assert.throws(function () { v2.deleteConnection(vaulted.id); }, /保险箱已锁定/);
+  v2.deleteConnection(normal.id);
+  await v2.unlockWithMaster('master-pass-1');
+  v2.deleteConnection(vaulted.id);
+  assert.equal(v2.listConnections().length, 0);
+});
+
+test('vault: 连接可在普通与保险箱之间移动，共用密码跟随来源区域', async function () {
+  var dir = tmpDir();
+  var v = newVault(dir);
+  await v.init();
+  var base = v.upsertConnection({ name: 'base', host: '10.0.0.1', username: 'root', authType: 'password' }, { password: 'shared-pw' });
+  var child = v.upsertConnection({ name: 'child', host: '10.0.0.2', username: 'root', authType: 'password', passwordFrom: base.id }, {});
+  assert.equal(child.requiresVault, false);
+  assert.equal(v.getConnectionForConnect(child.id).secret.password, 'shared-pw');
+  await v.setMasterPassword('', 'master-pass-1');
+
+  // 来源移入保险箱后，共用它的普通连接也需要解锁保险箱
+  var moved = v.upsertConnection({ id: base.id, name: 'base', host: '10.0.0.1', username: 'root', authType: 'password', inVault: true }, {});
+  assert.equal(moved.inVault, true);
+  var childListed = v.listConnections().find(function (c) { return c.id === child.id; });
+  assert.equal(childListed.inVault, false);
+  assert.equal(childListed.requiresVault, true);
+  assert.equal(v.getConnectionForConnect(child.id).secret.password, 'shared-pw');
+
+  v.lockVault();
+  assert.throws(function () { v.getConnectionForConnect(child.id); }, /保险箱已锁定/);
+  assert.throws(function () {
+    v.upsertConnection({ id: base.id, name: 'base', host: '10.0.0.1', username: 'root', authType: 'password', inVault: false }, {});
+  }, /保险箱已锁定/);
+  await v.unlockWithMaster('master-pass-1');
+  // 移回普通区后密码跟随移动，不再需要解锁保险箱
+  var back = v.upsertConnection({ id: base.id, name: 'base', host: '10.0.0.1', username: 'root', authType: 'password', inVault: false }, {});
+  assert.equal(back.inVault, false);
+  assert.equal(v.getConnectionForConnect(base.id).secret.password, 'shared-pw');
+  assert.equal(v.listConnections().find(function (c) { return c.id === child.id; }).requiresVault, false);
+  assert.equal(v.status().vaultLocked, false);
+});
+
+test('vault: 重命名分组会移动同组连接，支持合并、未分组与保险箱解锁校验', async function () {
+  var dir = tmpDir();
+  var v = newVault(dir);
+  await v.init();
+  var vaulted = v.upsertConnection({ name: 'va', group: '旧组', host: '10.0.0.1', username: 'root', authType: 'password', inVault: true }, { password: 'pw-a' });
+  var normal = v.upsertConnection({ name: 'nb', group: '旧组', host: '10.0.0.2', username: 'root', authType: 'password' }, { password: 'pw-b' });
+  var existing = v.upsertConnection({ name: 'nc', group: '已有组', host: '10.0.0.3', username: 'root', authType: 'password' }, {});
+  var ungrouped = v.upsertConnection({ name: 'nu', host: '10.0.0.4', username: 'root', authType: 'password' }, {});
+  await v.setMasterPassword('', 'master-pass-1');
+  v.lockVault();
+
+  // 纯普通连接的分组在保险箱锁定时也可重命名
+  var renamedNormal = v.renameGroup('已有组', '新组');
+  assert.equal(renamedNormal.renamed, 1);
+  assert.equal(renamedNormal.merged, false);
+  assert.equal(v.listConnections().find(function (c) { return c.id === existing.id; }).group, '新组');
+
+  // 未分组连接可以归入新分组
+  var renamedUngrouped = v.renameGroup('', '已归类');
+  assert.equal(renamedUngrouped.renamed, 1);
+  assert.equal(v.listConnections().find(function (c) { return c.id === ungrouped.id; }).group, '已归类');
+
+  // 含保险箱连接的分组需要先解锁保险箱
+  assert.throws(function () { v.renameGroup('旧组', '新组'); }, /保险箱已锁定/);
+  assert.equal(v.listConnections().filter(function (c) { return c.group === '旧组'; }).length, 2);
+
+  await v.unlockWithMaster('master-pass-1');
+  assert.equal(v.getConnectionForConnect(vaulted.id).secret.password, 'pw-a');
+  var merged = v.renameGroup('旧组', '新组');
+  assert.equal(merged.renamed, 2);
+  assert.equal(merged.merged, true);
+  var after = v.listConnections().filter(function (c) { return c.group === '新组'; });
+  assert.equal(after.length, 3);
+  assert.equal(v.getConnectionForConnect(vaulted.id).secret.password, 'pw-a');
+  assert.equal(v.getConnectionForConnect(normal.id).secret.password, 'pw-b');
+
+  // 非法名称与不存在的分组
+  assert.throws(function () { v.renameGroup('新组', '   '); }, /分组名称不能为空/);
+  assert.throws(function () { v.renameGroup('新组', '未分组'); }, /保留名称/);
+  assert.throws(function () { v.renameGroup('不存在', '其他'); }, /分组不存在/);
+
+  // 重新加载后分组名与凭据保持
+  var v2 = newVault(dir);
+  await v2.init();
+  assert.equal(v2.listConnections().filter(function (c) { return c.group === '新组'; }).length, 3);
+  await v2.unlockWithMaster('master-pass-1');
+  assert.equal(v2.getConnectionForConnect(vaulted.id).secret.password, 'pw-a');
+});
+
+test('vault: 保险箱锁定时可用当前主密码修改或移除主密码', async function () {
+  var dir = tmpDir();
+  var v = newVault(dir);
+  await v.init();
+  v.upsertConnection({ name: 'v', host: '10.0.0.1', username: 'root', authType: 'password', inVault: true }, { password: 'vault-pw' });
+  await v.setMasterPassword('', 'master-pass-1');
+  v.lockVault();
+
+  await assert.rejects(v.setMasterPassword('wrong-pass', 'master-pass-2'), /当前主密码不正确/);
+  var st = await v.setMasterPassword('master-pass-1', 'master-pass-2');
+  assert.equal(st.hasMaster, true);
+  assert.equal(st.vaultLocked, false);
+  assert.equal(v.getConnectionForConnect(v.listConnections()[0].id).secret.password, 'vault-pw');
+
+  v.lockVault();
+  await assert.rejects(v.removeMasterPassword('wrong-pass'), /当前主密码不正确/);
+  var removed = await v.removeMasterPassword('master-pass-2');
+  assert.equal(removed.hasMaster, false);
+  assert.equal(removed.vaultLocked, false);
+  assert.equal(v.getConnectionForConnect(v.listConnections()[0].id).secret.password, 'vault-pw');
+});
+
+test('vault: 仅支持当前保险箱文件格式', async function () {
+  var dir = tmpDir();
+  var file = path.join(dir, 'vault.json');
+  fs.writeFileSync(file, JSON.stringify({ format: 1, updatedAt: new Date().toISOString(), wraps: {}, payload: {} }));
+  var v = newVault(dir);
+  await assert.rejects(v.init(), /保险箱文件格式不受支持/);
+});
+
+test('vault: 普通区自动解锁失败时主密码不会误报解锁成功', async function () {
+  var dir = tmpDir();
+  var v = newVault(dir);
+  await v.init();
+  v.upsertConnection({ name: 'vaulted', host: '10.0.0.1', username: 'root', authType: 'password', inVault: true }, { password: 'vault-pw' });
+  await v.setMasterPassword('', 'master-pass-1');
+
+  var v2 = newVault(dir, { safeStorage: fakeSafeStorage(false), getMaterial: function () { return 'device-B'; } });
+  var st = await v2.init();
+  assert.equal(st.locked, true);
+  assert.equal(st.hasMaster, true);
+  assert.equal(st.vaultLocked, true);
+  await assert.rejects(v2.unlockWithMaster('master-pass-1'), /普通连接区/);
+  assert.equal(v2.status().locked, true);
+  assert.equal(v2.status().vaultLocked, true);
+});
+
+test('vault: 共用密码来源必须可表示为唯一的 用户名@主机', async function () {
+  var dir = tmpDir();
+  var v = newVault(dir);
+  await v.init();
+
+  var vncBase = v.upsertConnection({ name: 'vnc-a', protocol: 'vnc', host: '10.0.0.1', username: '', authType: 'password' }, { password: 'p' });
+  assert.throws(function () {
+    v.upsertConnection({ name: 'vnc-b', protocol: 'vnc', host: '10.0.0.2', username: '', authType: 'password', passwordFrom: vncBase.id }, {});
+  }, /用户名@主机/);
+
+  var atBase = v.upsertConnection({ name: 'at-user', host: '10.0.0.2', username: 'user@realm', authType: 'password' }, { password: 'p' });
+  assert.throws(function () {
+    v.upsertConnection({ name: 'at-child', host: '10.0.0.3', username: 'root', authType: 'password', passwordFrom: atBase.id }, {});
+  }, /用户名@主机/);
+
+  var base = v.upsertConnection({ name: 'base', host: '10.0.0.4', username: 'root', authType: 'password' }, { password: 'p' });
+  assert.throws(function () {
+    v.upsertConnection({ name: 'same-user-host', host: '10.0.0.4', port: 2222, username: 'root', authType: 'password', passwordFrom: base.id }, {});
+  }, /不唯一/);
+  var child = v.upsertConnection({ name: 'child', host: '10.0.0.5', username: 'root', authType: 'password', passwordFrom: base.id }, {});
+  assert.equal(child.passwordFrom, base.id);
+  // 新增与共用来源相同的 用户名@主机 会破坏已有引用，也应拒绝
+  assert.throws(function () {
+    v.upsertConnection({ name: 'dup', host: '10.0.0.4', port: 2222, username: 'root', authType: 'password' }, { password: 'p2' });
+  }, /不唯一/);
+
+  // 导出的文本必须可以原样重新导入
+  var text = v.exportConnectionsText();
+  var applied = v.applyConnectionBatch(text, {});
+  assert.equal(applied.updated, v.listConnections().length);
 });

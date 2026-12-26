@@ -26,8 +26,10 @@ function rangeSuffixes(hosts) {
   return hosts.map(function (_, idx) { return String(idx + 1); });
 }
 
-const VAULT_FORMAT = 1;
+const VAULT_FORMAT = 2;
 const MIN_MASTER_LEN = 8;
+// 主密码模式解锁后 12 小时自动锁定
+const DEFAULT_MASTER_AUTO_LOCK_MS = 12 * 60 * 60 * 1000;
 const PROTOCOLS = ['ssh', 'vnc', 'rdp'];
 const DEFAULT_PORTS = { ssh: 22, vnc: 5900, rdp: 3389 };
 
@@ -37,10 +39,10 @@ function normalizeProtocol(value, fallback) {
 }
 
 /**
- * 凭据保险库：
- * - 随机 DEK 加密全部连接与凭据（AES-256-GCM）
- * - DEK 可用主密码、系统安全存储、设备绑定三种方式包装
- * - 设置主密码后只保留主密码包装，启动必须输入主密码
+ * 凭据保险箱：
+ * - 连接配置与普通凭据始终保存在自动解锁区域（系统安全存储 / 设备绑定）
+ * - 勾选“放入保险箱”的连接，其密码 / 私钥口令保存在保险箱区，设置主密码后由主密码保护
+ * - 设置主密码后启动时不要求输入，打开保险箱连接时才按需解锁
  * - 明文只存在于主进程内存，不暴露明文读取接口给渲染进程
  */
 class Vault {
@@ -50,10 +52,26 @@ class Vault {
     this.platform = options.platform || process.platform;
     this.getMaterial = options.getMaterial || deviceKey.collectDeviceMaterial;
     this.scrypt = options.scrypt || core.SCRYPT;
-    this.dek = null;
-    this.wraps = null;
-    this.payload = null;
-    this.unlockMode = null;
+    this.autoLockMs = options.autoLockMs > 0 ? options.autoLockMs : DEFAULT_MASTER_AUTO_LOCK_MS;
+    this.autoLockAt = 0;
+    this.onAutoLock = typeof options.onAutoLock === 'function' ? options.onAutoLock : null;
+    this._now = typeof options.now === 'function' ? options.now : function () { return Date.now(); };
+    this._setTimeout = typeof options.setTimeout === 'function' ? options.setTimeout : function (fn, ms) { return setTimeout(fn, ms); };
+    this._clearTimeout = typeof options.clearTimeout === 'function' ? options.clearTimeout : function (handle) { clearTimeout(handle); };
+    this._autoLockTimer = null;
+
+    this.normalDek = null;
+    this.normalWraps = null;
+    this.normalPayload = null;
+    this.normalUnlockMode = null;
+
+    this.vaultDek = null;
+    this.vaultWraps = null;
+    this.vaultPayload = null;
+    this.vaultUnlockMode = null;
+
+    this._currentDoc = null;
+
     this.safeBackend = 'unavailable';
     this.lastAutoError = '';
   }
@@ -90,7 +108,7 @@ class Vault {
   async _makeSafeWrap(dek) {
     if (!this._safeAvailable()) return null;
     try {
-      var encrypted = this.safeStorage.encryptString((dek || this.dek).toString('base64'));
+      var encrypted = this.safeStorage.encryptString(dek.toString('base64'));
       return { data: Buffer.from(encrypted).toString('base64'), backend: this.safeBackend };
     } catch (e) {
       MyLog.warn('safeStorage wrap failed', e.message);
@@ -102,7 +120,7 @@ class Vault {
     var salt = crypto.randomBytes(16);
     var kek = await deviceKey.deriveDeviceKek(this._material(), salt, core);
     try {
-      var box = core.wrapDekWithKey(dek || this.dek, kek);
+      var box = core.wrapDekWithKey(dek, kek);
       return { salt: salt.toString('base64'), iv: box.iv, tag: box.tag, data: box.data };
     } finally {
       core.zero(kek);
@@ -110,76 +128,70 @@ class Vault {
   }
 
   async _buildAutoWraps(dek) {
-    var key = dek || this.dek;
     var auto = {};
-    var safe = await this._makeSafeWrap(key);
+    var safe = await this._makeSafeWrap(dek);
     if (safe) auto.safeStorage = safe;
-    auto.device = await this._makeDeviceWrap(key);
+    auto.device = await this._makeDeviceWrap(dek);
     return auto;
+  }
+
+  _modeForAutoWraps(auto) {
+    return auto && auto.safeStorage ? 'safe_storage' : 'device';
   }
 
   _newPayload() {
     return { connections: [], secrets: {}, settings: {} };
   }
 
-  _writeFile(opts) {
-    opts = opts || {};
-    if (!this.dek || !this.payload) throw new AppError('VAULT_LOCKED', '保险库尚未解锁');
+  _newVaultPayload() {
+    return { secrets: {} };
+  }
+
+  _writeFile() {
+    if (!this.normalDek || !this.normalPayload) throw new AppError('VAULT_LOCKED', '保险箱尚未解锁');
+    var vaultDoc;
+    if (this.vaultDek && this.vaultPayload) {
+      var vaultWraps = this.vaultWraps && this.vaultWraps.master
+        ? { master: this.vaultWraps.master }
+        : { auto: this.vaultWraps && this.vaultWraps.auto ? this.vaultWraps.auto : null };
+      if (!vaultWraps.master && !vaultWraps.auto) throw new AppError('VAULT_CORRUPT', '保险箱缺少解锁信息');
+      vaultDoc = {
+        wraps: vaultWraps,
+        payload: core.encryptPayload(this.vaultDek, this.vaultPayload)
+      };
+    } else if (this._currentDoc && this._currentDoc.format === VAULT_FORMAT && this._currentDoc.vault) {
+      // 保险箱锁定时只改普通区，原样保留已加密的保险箱数据
+      vaultDoc = this._currentDoc.vault;
+    } else {
+      throw new AppError('VAULT_LOCKED', '保险箱尚未解锁');
+    }
     var doc = {
       format: VAULT_FORMAT,
       updatedAt: new Date().toISOString(),
-      wraps: this.wraps,
-      payload: core.encryptPayload(this.dek, this.payload)
+      normal: {
+        wraps: { auto: this.normalWraps },
+        payload: core.encryptPayload(this.normalDek, this.normalPayload)
+      },
+      vault: vaultDoc
     };
     var dir = path.dirname(this.file);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    var bak = this.file + '.bak';
-    if (fs.existsSync(this.file) && !opts.dropBackup) {
-      try {
-        fs.copyFileSync(this.file, bak);
-        try { fs.chmodSync(bak, 0o600); } catch (e) {}
-      } catch (e) {}
-    }
     var tmp = this.file + '.tmp-' + process.pid + '-' + Date.now();
     var fd = fs.openSync(tmp, 'w', 0o600);
     try {
-      fs.writeFileSync(fd, JSON.stringify(doc, null, 2), 'utf8');
-      try { fs.fsyncSync(fd); } catch (e) {}
-    } finally {
-      fs.closeSync(fd);
+      try {
+        fs.writeFileSync(fd, JSON.stringify(doc, null, 2), 'utf8');
+        try { fs.fsyncSync(fd); } catch (e) {}
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, this.file);
+    } catch (e) {
+      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (e2) {}
+      throw e;
     }
-    fs.renameSync(tmp, this.file);
     try { fs.chmodSync(this.file, 0o600); } catch (e) {}
     this._currentDoc = doc;
-    if (opts.dropBackup) {
-      // 主密码/自动解锁状态变更后，不能保留旧包装（例如仍可用系统安全存储或设备绑定的 .bak）
-      try {
-        if (fs.existsSync(bak)) fs.unlinkSync(bak);
-      } catch (e) {
-        try {
-          fs.writeFileSync(bak, JSON.stringify(doc, null, 2), { encoding: 'utf8', mode: 0o600 });
-        } catch (e2) {}
-      }
-    }
-  }
-
-  _dropAutoBackup() {
-    var bak = this.file + '.bak';
-    try {
-      if (!fs.existsSync(bak)) return;
-      var doc = null;
-      try { doc = JSON.parse(fs.readFileSync(bak, 'utf8')); } catch (e) {}
-      if (doc && doc.wraps && doc.wraps.master) return;
-      // 已设置主密码时，清理仍带自动解锁包装（或无法识别）的旧备份
-      try {
-        fs.unlinkSync(bak);
-      } catch (e) {
-        try {
-          fs.copyFileSync(this.file, bak);
-          try { fs.chmodSync(bak, 0o600); } catch (e2) {}
-        } catch (e3) {}
-      }
-    } catch (e) {}
   }
 
   _readFile() {
@@ -187,105 +199,59 @@ class Vault {
     try {
       raw = fs.readFileSync(this.file, 'utf8');
     } catch (e) {
-      throw new AppError('VAULT_READ_FAILED', '读取保险库失败: ' + e.message);
+      throw new AppError('VAULT_READ_FAILED', '读取保险箱失败: ' + e.message);
     }
     var doc;
     try {
       doc = JSON.parse(raw);
     } catch (e) {
-      throw new AppError('VAULT_CORRUPT', '保险库文件已损坏，无法解析');
+      throw new AppError('VAULT_CORRUPT', '保险箱文件已损坏，无法解析');
     }
-    if (!doc || doc.format !== VAULT_FORMAT || !doc.wraps || !doc.payload) {
-      throw new AppError('VAULT_CORRUPT', '保险库文件格式不受支持');
+    if (!doc || typeof doc !== 'object' || doc.format !== VAULT_FORMAT) throw new AppError('VAULT_CORRUPT', '保险箱文件格式不受支持');
+    if (!doc.normal || !doc.normal.wraps || !doc.normal.payload || !doc.vault || !doc.vault.wraps || !doc.vault.payload) {
+      throw new AppError('VAULT_CORRUPT', '保险箱文件格式不受支持');
     }
     return doc;
   }
 
-  async init() {
-    if (!fs.existsSync(this.file)) {
-      this.dek = core.newDataKey();
-      this.payload = this._newPayload();
-      this.wraps = { auto: await this._buildAutoWraps() };
-      this.unlockMode = this.wraps.auto.safeStorage ? 'safe_storage' : 'device';
-      this._writeFile();
-      MyLog.info('vault created, auto unlock mode:', this.unlockMode);
-      return this.status();
-    }
-    var doc = this._readFile();
-    this.wraps = doc.wraps;
-    if (this.wraps.master) {
-      this._lockState();
-      this._dropAutoBackup();
-      return this.status();
-    }
-    var unlocked = await this.unlockAuto();
-    if (!unlocked) {
-      MyLog.warn('vault auto unlock failed:', this.lastAutoError);
-    }
-    return this.status();
-  }
-
-  _lockState() {
-    if (this.dek) core.zero(this.dek);
-    this.dek = null;
-    this.payload = null;
-    this.unlockMode = null;
-  }
-
-  lock() {
-    this._lockState();
-    return this.status();
-  }
-
-  status() {
-    var hasMaster = !!(this.wraps && this.wraps.master);
-    var hasAuto = !!(this.wraps && this.wraps.auto && (this.wraps.auto.safeStorage || this.wraps.auto.device));
-    return {
-      exists: fs.existsSync(this.file),
-      locked: !this.payload,
-      hasMaster: hasMaster,
-      canAutoUnlock: !this.payload && !hasMaster && hasAuto,
-      autoModes: (this.wraps && this.wraps.auto) ? Object.keys(this.wraps.auto) : [],
-      unlockMode: this.unlockMode,
-      safeBackend: this.safeBackend,
-      lastAutoError: this.lastAutoError || ''
-    };
-  }
-
-  _unwrapPayload(dek) {
+  _unwrapNormalPayload(dek, box) {
     var payload;
     try {
-      payload = core.decryptPayload(dek, this._currentDoc.payload);
+      payload = core.decryptPayload(dek, box);
     } catch (e) {
-      throw new AppError('VAULT_DECRYPT_FAILED', '保险库解密失败，文件可能已损坏');
+      throw new AppError('VAULT_DECRYPT_FAILED', '保险箱解密失败，文件可能已损坏');
     }
-    if (!payload || typeof payload !== 'object') throw new AppError('VAULT_CORRUPT', '保险库内容格式错误');
+    if (!payload || typeof payload !== 'object') throw new AppError('VAULT_CORRUPT', '保险箱内容格式错误');
     payload.connections = Array.isArray(payload.connections) ? payload.connections : [];
     payload.secrets = payload.secrets && typeof payload.secrets === 'object' ? payload.secrets : {};
     payload.settings = payload.settings && typeof payload.settings === 'object' ? payload.settings : {};
     return payload;
   }
 
-  async unlockAuto() {
-    this.lastAutoError = '';
-    if (!this.wraps || this.wraps.master) {
-      this.lastAutoError = '已设置主密码，需要输入主密码解锁';
-      return false;
+  _unwrapVaultPayload(dek, box) {
+    var payload;
+    try {
+      payload = core.decryptPayload(dek, box);
+    } catch (e) {
+      throw new AppError('VAULT_DECRYPT_FAILED', '保险箱解密失败，文件可能已损坏');
     }
-    var doc = this._readFile();
-    this._currentDoc = doc;
-    this.wraps = doc.wraps;
-    var auto = doc.wraps.auto || {};
+    if (!payload || typeof payload !== 'object') throw new AppError('VAULT_CORRUPT', '保险箱内容格式错误');
+    payload.secrets = payload.secrets && typeof payload.secrets === 'object' ? payload.secrets : {};
+    return payload;
+  }
+
+  async _tryUnlockAuto(wraps, payloadBox, kind) {
+    var auto = wraps && wraps.auto;
+    if (!auto) return null;
     if (auto.safeStorage && this._safeAvailable()) {
       try {
         var b64 = this.safeStorage.decryptString(Buffer.from(auto.safeStorage.data, 'base64'));
         var dek = Buffer.from(b64, 'base64');
         if (dek.length === core.KEY_LEN) {
-          var payload = this._unwrapPayload(dek);
-          this.dek = dek;
-          this.payload = payload;
-          this.unlockMode = 'safe_storage';
-          return true;
+          var payload = kind === 'vault'
+            ? this._unwrapVaultPayload(dek, payloadBox)
+            : this._unwrapNormalPayload(dek, payloadBox);
+          return { dek: dek, payload: payload, mode: 'safe_storage' };
         }
       } catch (e) {
         MyLog.warn('safeStorage auto unlock failed:', e.message);
@@ -297,11 +263,10 @@ class Vault {
         var kek = await deviceKey.deriveDeviceKek(this._material(), salt, core);
         try {
           var dek2 = core.unwrapDekWithKey(auto.device, kek);
-          var payload2 = this._unwrapPayload(dek2);
-          this.dek = dek2;
-          this.payload = payload2;
-          this.unlockMode = 'device';
-          return true;
+          var payload2 = kind === 'vault'
+            ? this._unwrapVaultPayload(dek2, payloadBox)
+            : this._unwrapNormalPayload(dek2, payloadBox);
+          return { dek: dek2, payload: payload2, mode: 'device' };
         } finally {
           core.zero(kek);
         }
@@ -310,40 +275,291 @@ class Vault {
       }
     }
     this.lastAutoError = '自动解锁失败：系统安全存储或设备环境已变化';
-    return false;
+    return null;
+  }
+
+  async _createNewFile() {
+    this.normalDek = core.newDataKey();
+    this.normalPayload = this._newPayload();
+    this.normalWraps = await this._buildAutoWraps(this.normalDek);
+    this.normalUnlockMode = this._modeForAutoWraps(this.normalWraps);
+    this.vaultDek = core.newDataKey();
+    this.vaultPayload = this._newVaultPayload();
+    this.vaultWraps = { auto: await this._buildAutoWraps(this.vaultDek) };
+    this.vaultUnlockMode = this._modeForAutoWraps(this.vaultWraps.auto);
+    this._writeFile();
+  }
+
+  async init() {
+    this.lastAutoError = '';
+    if (!fs.existsSync(this.file)) {
+      await this._createNewFile();
+      MyLog.info('vault created, auto unlock mode:', this.normalUnlockMode);
+      return this.status();
+    }
+    var doc = this._readFile();
+    this._currentDoc = doc;
+    this.normalWraps = doc.normal.wraps.auto || {};
+    this.vaultWraps = doc.vault.wraps;
+    this.normalDek = null;
+    this.normalPayload = null;
+    this.normalUnlockMode = null;
+    this.vaultDek = null;
+    this.vaultPayload = null;
+    this.vaultUnlockMode = null;
+
+    var normal = await this._tryUnlockAuto(doc.normal.wraps, doc.normal.payload, 'normal');
+    if (!normal) return this.status();
+    this.normalDek = normal.dek;
+    this.normalPayload = normal.payload;
+    this.normalUnlockMode = normal.mode;
+
+    if (!(this.vaultWraps && this.vaultWraps.master)) {
+      // 保险箱使用主密码保护时启动保持锁定，打开保险箱连接时再按需解锁
+      var vault = await this._tryUnlockAuto(doc.vault.wraps, doc.vault.payload, 'vault');
+      if (vault) {
+        this.vaultDek = vault.dek;
+        this.vaultPayload = vault.payload;
+        this.vaultUnlockMode = vault.mode;
+      }
+    }
+    return this.status();
+  }
+
+  _clearAutoLock() {
+    if (this._autoLockTimer !== null) {
+      try { this._clearTimeout(this._autoLockTimer); } catch (e) {}
+      this._autoLockTimer = null;
+    }
+    this.autoLockAt = 0;
+  }
+
+  _armAutoLock() {
+    if (!this.autoLockAt || !this.vaultPayload) return;
+    var delay = this.autoLockAt - this._now();
+    if (delay <= 0) {
+      this._fireAutoLock();
+      return;
+    }
+    var self = this;
+    this._autoLockTimer = this._setTimeout(function () {
+      self._autoLockTimer = null;
+      if (!self.autoLockAt || !self.vaultPayload) return;
+      if (self._now() >= self.autoLockAt) self._fireAutoLock();
+      else self._armAutoLock();
+    }, Math.min(delay, 0x7fffffff));
+    if (this._autoLockTimer && typeof this._autoLockTimer.unref === 'function') {
+      try { this._autoLockTimer.unref(); } catch (e) {}
+    }
+  }
+
+  _scheduleMasterAutoLock() {
+    this._clearAutoLock();
+    if (!this.vaultPayload || !this.vaultWraps || !this.vaultWraps.master) return;
+    if (this.vaultUnlockMode !== 'master') return;
+    this.autoLockAt = this._now() + this.autoLockMs;
+    this._armAutoLock();
+  }
+
+  _fireAutoLock() {
+    this._autoLockTimer = null;
+    if (!this.autoLockAt) return;
+    this.autoLockAt = 0;
+    var status = this.lockVault();
+    MyLog.info('vault area auto locked after master password timeout');
+    if (this.onAutoLock) {
+      try { this.onAutoLock(status); } catch (e) { MyLog.warn('vault auto lock callback failed', e && e.message); }
+    }
+  }
+
+  _lockVaultState() {
+    this._clearAutoLock();
+    if (this.vaultDek) core.zero(this.vaultDek);
+    this.vaultDek = null;
+    this.vaultPayload = null;
+    this.vaultUnlockMode = null;
+  }
+
+  _lockNormalState() {
+    if (this.normalDek) core.zero(this.normalDek);
+    this.normalDek = null;
+    this.normalPayload = null;
+    this.normalUnlockMode = null;
+  }
+
+  /** 仅锁定保险箱区域：普通连接仍可使用 */
+  lockVault() {
+    this._lockVaultState();
+    return this.status();
+  }
+
+  /** 完整锁定（模拟重启） */
+  lock() {
+    this._lockVaultState();
+    this._lockNormalState();
+    return this.status();
+  }
+
+  status() {
+    var hasMaster = !!(this.vaultWraps && this.vaultWraps.master);
+    var normalAuto = this.normalWraps || (this._currentDoc && this._currentDoc.normal && this._currentDoc.normal.wraps ? this._currentDoc.normal.wraps.auto : null);
+    var autoSource = (this.vaultWraps && this.vaultWraps.auto) || normalAuto || null;
+    var hasAuto = !!(autoSource && (autoSource.safeStorage || autoSource.device));
+    var vaultCount = 0;
+    if (this.normalPayload) {
+      this.normalPayload.connections.forEach(function (c) { if (c && c.inVault) vaultCount++; });
+    }
+    return {
+      exists: fs.existsSync(this.file),
+      locked: !this.normalPayload,
+      vaultLocked: !this.vaultPayload,
+      unlocked: !!this.normalPayload,
+      vaultUnlocked: !!this.vaultPayload,
+      hasMaster: hasMaster,
+      canAutoUnlock: !this.normalPayload && !hasMaster && hasAuto,
+      autoModes: autoSource ? Object.keys(autoSource) : [],
+      unlockMode: this.vaultUnlockMode || this.normalUnlockMode,
+      normalUnlockMode: this.normalUnlockMode,
+      vaultUnlockMode: this.vaultUnlockMode,
+      safeBackend: this.safeBackend,
+      lastAutoError: this.lastAutoError || '',
+      autoLockMs: this.autoLockMs,
+      autoLockAt: this.autoLockAt ? new Date(this.autoLockAt).toISOString() : '',
+      autoLockRemainingMs: this.autoLockAt ? Math.max(0, this.autoLockAt - this._now()) : 0,
+      vaultCount: vaultCount
+    };
+  }
+
+  _decryptVaultWithMasterDoc(doc, password, wrongMessage) {
+    if (!doc || doc.format !== VAULT_FORMAT || !doc.vault || !doc.vault.wraps || !doc.vault.wraps.master) {
+      throw new AppError('NO_MASTER', '未设置主密码');
+    }
+    if (typeof password !== 'string' || !password) throw new AppError('INVALID_MASTER', '请输入主密码');
+    var promise = core.unwrapDekWithSecret(doc.vault.wraps.master, password).then(function (dek) {
+      var payload;
+      try {
+        payload = this._unwrapVaultPayload(dek, doc.vault.payload);
+      } catch (e) {
+        core.zero(dek);
+        throw e;
+      }
+      return { dek: dek, payload: payload };
+    }.bind(this), function () {
+      throw new AppError('INVALID_MASTER', wrongMessage || '主密码不正确');
+    });
+    return promise;
+  }
+
+  async unlockAuto() {
+    this.lastAutoError = '';
+    var doc = this._readFile();
+    this._currentDoc = doc;
+    this.normalWraps = doc.normal.wraps.auto || this.normalWraps;
+    this.vaultWraps = doc.vault.wraps;
+    if (!this.normalPayload) {
+      var normal = await this._tryUnlockAuto(doc.normal.wraps, doc.normal.payload, 'normal');
+      if (normal) {
+        this.normalDek = normal.dek;
+        this.normalPayload = normal.payload;
+        this.normalUnlockMode = normal.mode;
+      }
+    }
+    if (!this.vaultPayload && !(this.vaultWraps && this.vaultWraps.master)) {
+      var vault = await this._tryUnlockAuto(doc.vault.wraps, doc.vault.payload, 'vault');
+      if (vault) {
+        this.vaultDek = vault.dek;
+        this.vaultPayload = vault.payload;
+        this.vaultUnlockMode = vault.mode;
+      }
+    }
+    if (!this.normalPayload) {
+      if (!this.lastAutoError) this.lastAutoError = '自动解锁失败：系统安全存储或设备环境已变化';
+      return false;
+    }
+    if (this.vaultWraps && this.vaultWraps.master && !this.vaultPayload) {
+      this.lastAutoError = '已设置主密码，需要输入主密码解锁保险箱';
+      return false;
+    }
+    return true;
   }
 
   async unlockWithMaster(password) {
     if (typeof password !== 'string' || !password) {
       throw new AppError('INVALID_MASTER', '请输入主密码');
     }
+    if (!this.normalPayload) {
+      throw new AppError('VAULT_LOCKED', '普通连接区自动解锁失败，主密码无法解锁普通连接区');
+    }
     var doc = this._readFile();
-    if (!doc.wraps.master) throw new AppError('NO_MASTER', '未设置主密码');
-    var dek;
-    try {
-      dek = await core.unwrapDekWithSecret(doc.wraps.master, password);
-    } catch (e) {
-      throw new AppError('INVALID_MASTER', '主密码不正确');
-    }
+    if (!doc.vault.wraps.master) throw new AppError('NO_MASTER', '未设置主密码');
+    var dec = await this._decryptVaultWithMasterDoc(doc, password);
+    if (this.vaultDek) core.zero(this.vaultDek);
     this._currentDoc = doc;
-    var payload;
-    try {
-      payload = this._unwrapPayload(dek);
-    } catch (e) {
-      core.zero(dek);
-      throw e;
-    }
-    if (this.dek) core.zero(this.dek);
-    this.wraps = doc.wraps;
-    this.dek = dek;
-    this.payload = payload;
-    this.unlockMode = 'master';
+    this.vaultWraps = doc.vault.wraps;
+    this.vaultDek = dec.dek;
+    this.vaultPayload = dec.payload;
+    this.vaultUnlockMode = 'master';
     this.lastAutoError = '';
+    this._scheduleMasterAutoLock();
     return this.status();
   }
 
   _requireUnlocked() {
-    if (!this.payload) throw new AppError('VAULT_LOCKED', '保险库已锁定，请先解锁');
+    if (!this.normalPayload) throw new AppError('VAULT_LOCKED', '保险箱已锁定，请先解锁');
+  }
+
+  _requireVaultUnlocked() {
+    if (!this.vaultPayload) throw new AppError('VAULT_LOCKED', '保险箱已锁定，请输入主密码解锁');
+  }
+
+  _snapshotVaultState() {
+    return {
+      dek: this.vaultDek,
+      wraps: this.vaultWraps,
+      payload: this.vaultPayload,
+      mode: this.vaultUnlockMode
+    };
+  }
+
+  _ensureVaultStateCurrent(snapshot, message) {
+    if (!this.vaultPayload || !this.vaultDek ||
+        this.vaultPayload !== snapshot.payload ||
+        this.vaultDek !== snapshot.dek ||
+        this.vaultWraps !== snapshot.wraps ||
+        this.vaultUnlockMode !== snapshot.mode) {
+      throw new AppError('VAULT_LOCKED', message || '保险箱已锁定，请重新解锁后再操作');
+    }
+  }
+
+  _restoreVaultState(snapshot) {
+    this.vaultDek = snapshot.dek;
+    this.vaultWraps = snapshot.wraps;
+    this.vaultPayload = snapshot.payload;
+    this.vaultUnlockMode = snapshot.mode;
+  }
+
+  _scheduleMasterAutoLockAfterFailedChange(ready) {
+    if (ready.wasLocked && this.vaultPayload && this.vaultWraps && this.vaultWraps.master && this.vaultUnlockMode === 'master') {
+      this._scheduleMasterAutoLock();
+    }
+  }
+
+  async _ensureVaultReadyForMasterChange(currentPassword) {
+    if (this.vaultPayload) return { wasLocked: false };
+    if (this.vaultWraps && this.vaultWraps.master) {
+      var doc = this._readFile();
+      var dec = await this._decryptVaultWithMasterDoc(doc, currentPassword, '当前主密码不正确');
+      if (this.vaultDek) core.zero(this.vaultDek);
+      this._currentDoc = doc;
+      this.vaultWraps = doc.vault.wraps;
+      this.vaultDek = dec.dek;
+      this.vaultPayload = dec.payload;
+      this.vaultUnlockMode = 'master';
+      return { wasLocked: true, alreadyVerified: true };
+    }
+    await this.unlockAuto();
+    if (!this.vaultPayload) throw new AppError('VAULT_LOCKED', '保险箱尚未解锁');
+    return { wasLocked: true, alreadyVerified: false };
   }
 
   async setMasterPassword(currentPassword, newPassword) {
@@ -352,68 +568,89 @@ class Vault {
       throw new AppError('WEAK_MASTER', '主密码至少需要 ' + MIN_MASTER_LEN + ' 个字符');
     }
     if (newPassword.length > 256) throw new AppError('WEAK_MASTER', '主密码过长');
-    if (this.wraps.master) {
-      await this._verifyMaster(currentPassword);
-    }
-    // 更换解锁方式时轮换 DEK，使旧文件副本中的旧 DEK 无法解密后续写入的载荷
-    var oldDek = this.dek;
-    var oldWraps = this.wraps;
-    var newDek = core.newDataKey();
-    var wrap;
+    var ready = await this._ensureVaultReadyForMasterChange(currentPassword);
+    var snapshot = this._snapshotVaultState();
     try {
-      wrap = await core.wrapDekWithSecret(newDek, newPassword, this.scrypt);
+      if (!snapshot.payload || !snapshot.dek) throw new AppError('VAULT_LOCKED', '保险箱已锁定，请先解锁');
+      var wasMaster = !!(snapshot.wraps && snapshot.wraps.master);
+      if (wasMaster && !ready.alreadyVerified) {
+        await this._verifyMaster(currentPassword);
+        this._ensureVaultStateCurrent(snapshot, '保险箱已锁定，请重新解锁后再修改主密码');
+      }
+      // 更换解锁方式时轮换保险箱 DEK，使旧文件副本中的旧 DEK 无法解密后续写入的保险箱载荷
+      var newDek = core.newDataKey();
+      var wrap;
+      try {
+        wrap = await core.wrapDekWithSecret(newDek, newPassword, this.scrypt);
+        this._ensureVaultStateCurrent(snapshot, '保险箱已锁定，请重新解锁后再修改主密码');
+      } catch (e) {
+        core.zero(newDek);
+        throw e;
+      }
+      this.vaultDek = newDek;
+      this.vaultWraps = { master: wrap };
+      this.vaultUnlockMode = 'master';
+      try {
+        this._writeFile();
+      } catch (e) {
+        core.zero(newDek);
+        this._restoreVaultState(snapshot);
+        throw e;
+      }
+      core.zero(snapshot.dek);
+      // 从自动解锁切换到主密码模式或刚解锁时开始 12 小时倒计时；已解锁的主密码模式沿用原解锁时间
+      if (!wasMaster || ready.wasLocked) this._scheduleMasterAutoLock();
+      return this.status();
     } catch (e) {
-      core.zero(newDek);
+      this._scheduleMasterAutoLockAfterFailedChange(ready);
       throw e;
     }
-    this.dek = newDek;
-    this.wraps = { master: wrap };
-    try {
-      this._writeFile({ dropBackup: true });
-    } catch (e) {
-      core.zero(newDek);
-      this.dek = oldDek;
-      this.wraps = oldWraps;
-      throw e;
-    }
-    core.zero(oldDek);
-    this.unlockMode = 'master';
-    return this.status();
   }
 
   async removeMasterPassword(currentPassword) {
     this._requireUnlocked();
-    if (!this.wraps.master) throw new AppError('NO_MASTER', '当前未设置主密码');
-    await this._verifyMaster(currentPassword);
-    var oldDek = this.dek;
-    var oldWraps = this.wraps;
-    var newDek = core.newDataKey();
-    var auto;
+    if (!this.vaultWraps || !this.vaultWraps.master) throw new AppError('NO_MASTER', '当前未设置主密码');
+    var ready = await this._ensureVaultReadyForMasterChange(currentPassword);
+    var snapshot = this._snapshotVaultState();
     try {
-      auto = await this._buildAutoWraps(newDek);
+      if (!snapshot.payload || !snapshot.dek) throw new AppError('VAULT_LOCKED', '保险箱已锁定，请先解锁');
+      if (!snapshot.wraps || !snapshot.wraps.master) throw new AppError('NO_MASTER', '当前未设置主密码');
+      if (!ready.alreadyVerified) {
+        await this._verifyMaster(currentPassword);
+        this._ensureVaultStateCurrent(snapshot, '保险箱已锁定，请重新解锁后再移除主密码');
+      }
+      var newDek = core.newDataKey();
+      var auto;
+      try {
+        auto = await this._buildAutoWraps(newDek);
+        this._ensureVaultStateCurrent(snapshot, '保险箱已锁定，请重新解锁后再移除主密码');
+      } catch (e) {
+        core.zero(newDek);
+        throw e;
+      }
+      this.vaultDek = newDek;
+      this.vaultWraps = { auto: auto };
+      this.vaultUnlockMode = this._modeForAutoWraps(auto);
+      try {
+        this._writeFile();
+      } catch (e) {
+        core.zero(newDek);
+        this._restoreVaultState(snapshot);
+        throw e;
+      }
+      core.zero(snapshot.dek);
+      this._clearAutoLock();
+      return this.status();
     } catch (e) {
-      core.zero(newDek);
+      this._scheduleMasterAutoLockAfterFailedChange(ready);
       throw e;
     }
-    this.dek = newDek;
-    this.wraps = { auto: auto };
-    try {
-      this._writeFile({ dropBackup: true });
-    } catch (e) {
-      core.zero(newDek);
-      this.dek = oldDek;
-      this.wraps = oldWraps;
-      throw e;
-    }
-    core.zero(oldDek);
-    this.unlockMode = this.wraps.auto.safeStorage ? 'safe_storage' : 'device';
-    return this.status();
   }
 
   async _verifyMaster(password) {
     if (typeof password !== 'string' || !password) throw new AppError('INVALID_MASTER', '请输入当前主密码');
     try {
-      var dek = await core.unwrapDekWithSecret(this.wraps.master, password);
+      var dek = await core.unwrapDekWithSecret(this.vaultWraps.master, password);
       core.zero(dek);
     } catch (e) {
       throw new AppError('INVALID_MASTER', '当前主密码不正确');
@@ -425,7 +662,35 @@ class Vault {
   listConnections() {
     this._requireUnlocked();
     var self = this;
-    return this.payload.connections.map(function (c) { return self._sanitizeConnection(c); });
+    return this.normalPayload.connections.map(function (c) { return self._sanitizeConnection(c); });
+  }
+
+  _findConnection(id) {
+    if (!this.normalPayload) return null;
+    return this.normalPayload.connections.find(function (c) { return c.id === id; }) || null;
+  }
+
+  _requiresVault(connection, visited) {
+    if (!connection) return false;
+    visited = visited || new Set();
+    if (visited.has(connection.id)) return false;
+    visited.add(connection.id);
+    if (connection.inVault) return true;
+    if ((connection.authType || 'password') === 'password' && connection.passwordFrom && this.normalPayload) {
+      var source = this.normalPayload.connections.find(function (c) { return c.id === connection.passwordFrom; });
+      return source ? this._requiresVault(source, visited) : false;
+    }
+    return false;
+  }
+
+  _secretMapFor(connection, create) {
+    if (connection && connection.inVault) {
+      this._requireVaultUnlocked();
+      if (create && !this.vaultPayload.secrets) this.vaultPayload.secrets = {};
+      return this.vaultPayload.secrets;
+    }
+    if (create && !this.normalPayload.secrets) this.normalPayload.secrets = {};
+    return this.normalPayload.secrets;
   }
 
   /**
@@ -438,22 +703,35 @@ class Vault {
     visited = visited || new Set();
     if (visited.has(connection.id)) return '';
     visited.add(connection.id);
-    if (connection.authType !== 'password') return '';
+    if ((connection.authType || 'password') !== 'password') return '';
     if (connection.passwordFrom) {
-      var source = this.payload.connections.find(function (c) { return c.id === connection.passwordFrom; });
+      var source = this.normalPayload.connections.find(function (c) { return c.id === connection.passwordFrom; });
       return source ? this._passwordFor(source, visited) : '';
     }
     if (connection.rememberPassword === false) return '';
-    var secret = this.payload.secrets[connection.id];
+    var map = this._secretMapFor(connection, false);
+    var secret = map[connection.id];
     return secret && typeof secret.password === 'string' ? secret.password : '';
   }
 
   _sanitizeConnection(c) {
-    var secret = this.payload.secrets[c.id] || {};
+    var secret = {};
+    try {
+      var map = this._secretMapFor(c, false);
+      secret = map[c.id] || {};
+    } catch (e) {
+      if (!(e instanceof AppError && e.code === 'VAULT_LOCKED')) throw e;
+    }
     var hasPassword = false;
     if ((c.authType || 'password') === 'password') {
-      if (c.passwordFrom) hasPassword = !!this._passwordFor(c);
-      else hasPassword = typeof secret.password === 'string' && secret.password.length > 0;
+      if (c.passwordFrom) {
+        try { hasPassword = !!this._passwordFor(c); } catch (e) {
+          if (!(e instanceof AppError && e.code === 'VAULT_LOCKED')) throw e;
+          hasPassword = false;
+        }
+      } else {
+        hasPassword = typeof secret.password === 'string' && secret.password.length > 0;
+      }
     }
     var protocol = c.protocol || 'ssh';
     return {
@@ -473,6 +751,8 @@ class Vault {
       hasPassword: hasPassword,
       hasPassphrase: typeof secret.passphrase === 'string' && secret.passphrase.length > 0,
       passwordFrom: c.passwordFrom || '',
+      inVault: !!c.inVault,
+      requiresVault: this._requiresVault(c),
       createdAt: c.createdAt || '',
       updatedAt: c.updatedAt || ''
     };
@@ -507,6 +787,7 @@ class Vault {
     var id = prev.id || (typeof input.id === 'string' && input.id ? input.id : crypto.randomUUID());
     var passwordFrom = authType === 'password' ? str(input.passwordFrom, prev.passwordFrom || '') : '';
     if (passwordFrom === id) throw new AppError('INVALID_PROFILE', '密码来源不能是连接自身');
+    var inVault = input.inVault === undefined ? !!prev.inVault : !!input.inVault;
     return {
       id: id,
       name: name,
@@ -522,6 +803,7 @@ class Vault {
       rememberPassword: input.rememberPassword === undefined ? (prev.rememberPassword !== false) : !!input.rememberPassword,
       rememberPassphrase: input.rememberPassphrase === undefined ? (prev.rememberPassphrase !== false) : !!input.rememberPassphrase,
       passwordFrom: passwordFrom,
+      inVault: inVault,
       createdAt: prev.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
@@ -531,7 +813,7 @@ class Vault {
     if (!passwordFrom) return;
     if (passwordFrom === id) throw new AppError('INVALID_PROFILE', '密码来源不能是连接自身');
     var byId = {};
-    this.payload.connections.forEach(function (c) { byId[c.id] = c; });
+    this.normalPayload.connections.forEach(function (c) { byId[c.id] = c; });
     var seen = {};
     var cur = passwordFrom;
     while (cur) {
@@ -546,6 +828,28 @@ class Vault {
     }
   }
 
+  _shareRefOf(connection) {
+    return connectionBatch.shareRefFor(connection);
+  }
+
+  _validateShareRefs(connections) {
+    var byId = {};
+    var refCounts = {};
+    connections.forEach(function (c) {
+      byId[c.id] = c;
+      var ref = this._shareRefOf(c);
+      if (ref) refCounts[ref] = (refCounts[ref] || 0) + 1;
+    }, this);
+    connections.forEach(function (c) {
+      if (!c.passwordFrom) return;
+      var source = byId[c.passwordFrom];
+      if (!source) throw new AppError('INVALID_PROFILE', '密码来源连接不存在');
+      var ref = this._shareRefOf(source);
+      if (!ref) throw new AppError('INVALID_PROFILE', '共用密码的来源连接必须使用“用户名@主机”格式，且用户名和主机不能为空或包含 @');
+      if (refCounts[ref] > 1) throw new AppError('INVALID_PROFILE', '共用密码的来源“' + ref + '”不唯一，请调整用户名或主机');
+    }, this);
+  }
+
   /**
    * @param {object} input 连接字段
    * @param {object} secretUpdate { password?: undefined保持 | null清除 | string设置, passphrase同理 }
@@ -554,13 +858,14 @@ class Vault {
     this._requireUnlocked();
     input = input || {};
     var secretInput = secretUpdate || {};
-    if (!this.payload.secrets) this.payload.secrets = {};
+    if (!this.normalPayload.secrets) this.normalPayload.secrets = {};
     var idx = -1;
     if (input.id) {
-      idx = this.payload.connections.findIndex(function (c) { return c.id === input.id; });
+      idx = this.normalPayload.connections.findIndex(function (c) { return c.id === input.id; });
       if (idx < 0) throw new AppError('NOT_FOUND', '连接不存在或已被删除');
     }
-    var prev = idx >= 0 ? this.payload.connections[idx] : null;
+    var prev = idx >= 0 ? this.normalPayload.connections[idx] : null;
+    if (prev && prev.inVault) this._requireVaultUnlocked();
     var rawHost = input.host === undefined || input.host === null ? (prev ? prev.host : '') : input.host;
     var hosts = hostRange.expandHosts(rawHost);
     if (hosts.length > 1) {
@@ -571,8 +876,15 @@ class Vault {
     }
     input = Object.assign({}, input, { host: hosts[0] });
     var profile = this._cleanProfile(input, prev);
+    if (profile.inVault) this._requireVaultUnlocked();
     this._validatePasswordSource(profile.id, profile.passwordFrom, profile.protocol);
-    var secret = Object.assign({}, this.payload.secrets[profile.id] || {});
+    var secret = {};
+    if (prev) {
+      var prevMap = prev.inVault
+        ? (this.vaultPayload && this.vaultPayload.secrets) || {}
+        : (this.normalPayload.secrets || {});
+      secret = Object.assign({}, prevMap[prev.id] || {});
+    }
 
     // 在单连接编辑中直接输入新密码时自动解除“共用密码”
     if (profile.authType === 'password' && profile.passwordFrom && typeof secretInput.password === 'string' && secretInput.password.length > 0) {
@@ -602,11 +914,26 @@ class Vault {
       delete secret.passphrase;
     }
 
-    if (idx >= 0) this.payload.connections[idx] = profile;
-    else this.payload.connections.push(profile);
+    var nextConnections;
+    if (idx >= 0) {
+      nextConnections = this.normalPayload.connections.slice();
+      nextConnections[idx] = profile;
+    } else {
+      nextConnections = this.normalPayload.connections.concat([profile]);
+    }
+    this._validateShareRefs(nextConnections);
+    if (idx >= 0) this.normalPayload.connections[idx] = profile;
+    else this.normalPayload.connections.push(profile);
 
-    if (Object.keys(secret).length > 0) this.payload.secrets[profile.id] = secret;
-    else delete this.payload.secrets[profile.id];
+    var targetMap = profile.inVault
+      ? (this.vaultPayload.secrets || (this.vaultPayload.secrets = {}))
+      : (this.normalPayload.secrets || (this.normalPayload.secrets = {}));
+    var otherMap = null;
+    if (profile.inVault) otherMap = this.normalPayload.secrets;
+    else if (prev && prev.inVault) otherMap = this.vaultPayload.secrets;
+    if (Object.keys(secret).length > 0) targetMap[profile.id] = secret;
+    else delete targetMap[profile.id];
+    if (otherMap) delete otherMap[profile.id];
 
     this._writeFile();
     return this._sanitizeConnection(profile);
@@ -626,6 +953,9 @@ class Vault {
       return self._cleanProfile(itemInput, null);
     });
     profiles.forEach(function (profile) { self._validatePasswordSource(profile.id, profile.passwordFrom, profile.protocol); });
+    var anyVault = profiles.some(function (p) { return !!p.inVault; });
+    if (anyVault) this._requireVaultUnlocked();
+    this._validateShareRefs(this.normalPayload.connections.concat(profiles));
     var secrets = profiles.map(function (profile) {
       var secret = {};
       if (profile.authType === 'password') {
@@ -640,9 +970,19 @@ class Vault {
       return secret;
     });
     profiles.forEach(function (profile, i) {
-      self.payload.connections.push(profile);
-      if (Object.keys(secrets[i]).length > 0) self.payload.secrets[profile.id] = secrets[i];
-      else delete self.payload.secrets[profile.id];
+      self.normalPayload.connections.push(profile);
+      if (Object.keys(secrets[i]).length > 0) {
+        if (profile.inVault) {
+          if (!self.vaultPayload.secrets) self.vaultPayload.secrets = {};
+          self.vaultPayload.secrets[profile.id] = secrets[i];
+        } else {
+          if (!self.normalPayload.secrets) self.normalPayload.secrets = {};
+          self.normalPayload.secrets[profile.id] = secrets[i];
+        }
+      } else {
+        if (self.normalPayload.secrets) delete self.normalPayload.secrets[profile.id];
+        if (self.vaultPayload && self.vaultPayload.secrets) delete self.vaultPayload.secrets[profile.id];
+      }
     });
     this._writeFile();
     return {
@@ -672,30 +1012,75 @@ class Vault {
       if (!seen[id]) { seen[id] = true; unique.push(id); }
     });
     var existing = {};
-    this.payload.connections.forEach(function (c) { existing[c.id] = true; });
+    this.normalPayload.connections.forEach(function (c) { existing[c.id] = c; });
     var targets = unique.filter(function (id) { return existing[id]; });
     if (!targets.length) throw new AppError('NOT_FOUND', '连接不存在或已被删除');
+    if (targets.some(function (id) { return existing[id].inVault; })) this._requireVaultUnlocked();
     var del = {};
     targets.forEach(function (id) { del[id] = true; });
-    this.payload.connections = this.payload.connections.filter(function (c) { return !del[c.id]; });
-    targets.forEach(function (id) { delete this.payload.secrets[id]; }, this);
+    this.normalPayload.connections = this.normalPayload.connections.filter(function (c) { return !del[c.id]; });
+    targets.forEach(function (id) {
+      var c = existing[id];
+      if (c && c.inVault) {
+        if (this.vaultPayload && this.vaultPayload.secrets) delete this.vaultPayload.secrets[id];
+      } else if (this.normalPayload.secrets) {
+        delete this.normalPayload.secrets[id];
+      }
+    }, this);
     // 解除指向被删除连接的密码共用，避免留下失效引用
-    this.payload.connections.forEach(function (c) {
+    this.normalPayload.connections.forEach(function (c) {
       if (c.passwordFrom && del[c.passwordFrom]) c.passwordFrom = '';
     });
     this._writeFile();
     return { deleted: targets.length, ids: targets };
   }
 
+  /**
+   * 重命名分组：把原分组下的全部连接改为新分组（不修改密码与共用关系）。
+   * 原分组为空字符串表示“未分组”；新分组与已有分组同名时自动合并。
+   * 分组内含保险箱连接时需要先解锁保险箱。
+   */
+  renameGroup(fromGroup, toGroup) {
+    this._requireUnlocked();
+    if (typeof fromGroup !== 'string' || typeof toGroup !== 'string') {
+      throw new AppError('INVALID_ARGUMENT', '分组名称不合法');
+    }
+    var from = fromGroup.trim();
+    var to = toGroup.trim();
+    if (!to) throw new AppError('INVALID_ARGUMENT', '分组名称不能为空');
+    if (to.length > 100) throw new AppError('INVALID_ARGUMENT', '分组名称不能超过 100 个字符');
+    if (/[\u0000-\u001f\u007f]/.test(to)) throw new AppError('INVALID_ARGUMENT', '分组名称包含非法字符');
+    if (to === '未分组') throw new AppError('INVALID_ARGUMENT', '“未分组”是保留名称，请换一个分组名');
+    if (from === to) return { renamed: 0, group: to, merged: false };
+    function groupKey(c) {
+      var g = c.group || '';
+      return g === '未分组' ? '' : g;
+    }
+    if (from === '未分组') from = '';
+    var connections = this.normalPayload.connections;
+    var targets = connections.filter(function (c) { return groupKey(c) === from; });
+    if (!targets.length) throw new AppError('NOT_FOUND', '分组不存在或已被删除');
+    if (targets.some(function (c) { return !!c.inVault; })) this._requireVaultUnlocked();
+    var merged = connections.some(function (c) { return groupKey(c) === to; });
+    var now = new Date().toISOString();
+    targets.forEach(function (c) {
+      c.group = to;
+      c.updatedAt = now;
+    });
+    this._writeFile();
+    return { renamed: targets.length, group: to, merged: merged };
+  }
+
   // ---------------- 批量设置连接 ----------------
 
   exportConnectionsText() {
     this._requireUnlocked();
+    this._validateShareRefs(this.normalPayload.connections);
     return connectionBatch.serialize(this.listConnections());
   }
 
   /**
-   * 按文本批量新增 / 更新 / 删除连接，全部校验通过后一次性写入保险库。
+   * 按文本批量新增 / 更新 / 删除连接，全部校验通过后一次性写入保险箱。
    * @param {string} text 文本格式连接列表
    * @param {object} opts { deleteMissing?: boolean }
    */
@@ -709,7 +1094,7 @@ class Vault {
     }
 
     var existingById = {};
-    this.payload.connections.forEach(function (c) { existingById[c.id] = c; });
+    this.normalPayload.connections.forEach(function (c) { existingById[c.id] = c; });
 
     var finalIds = plan.items.map(function (item) { return item.id || crypto.randomUUID(); });
     // 预校验“密码同”引用与循环（基于最终 id）
@@ -740,13 +1125,29 @@ class Vault {
       }
     }
 
-    // 在副本上完成全部修改，校验无误后再替换并只写一次文件
-    var connections = this.payload.connections.map(function (c) { return Object.assign({}, c); });
-    var secrets = {};
-    var oldSecrets = this.payload.secrets || {};
-    Object.keys(oldSecrets).forEach(function (id) {
-      secrets[id] = Object.assign({}, oldSecrets[id]);
+    var touchesVault = plan.items.some(function (item) {
+      var prev = item.id ? existingById[item.id] : null;
+      return !!(prev && prev.inVault) || !!(item.profile && item.profile.inVault);
+    }) || plan.deleteIds.some(function (id) {
+      return !!(existingById[id] && existingById[id].inVault);
     });
+    if (touchesVault) this._requireVaultUnlocked();
+
+    // 在副本上完成全部修改，校验无误后再替换并只写一次文件
+    var connections = this.normalPayload.connections.map(function (c) { return Object.assign({}, c); });
+    var secretsNormal = {};
+    var oldSecretsNormal = this.normalPayload.secrets || {};
+    Object.keys(oldSecretsNormal).forEach(function (id) {
+      secretsNormal[id] = Object.assign({}, oldSecretsNormal[id]);
+    });
+    var secretsVault = null;
+    if (this.vaultPayload) {
+      secretsVault = {};
+      var oldSecretsVault = this.vaultPayload.secrets || {};
+      Object.keys(oldSecretsVault).forEach(function (id) {
+        secretsVault[id] = Object.assign({}, oldSecretsVault[id]);
+      });
+    }
 
     var counts = { created: 0, updated: 0, deleted: 0, items: plan.items.length };
     plan.items.forEach(function (item, i) {
@@ -756,7 +1157,17 @@ class Vault {
         passwordFrom: refFinalIds[i] || ''
       });
       var profile = this._cleanProfile(input, prev);
-      var secret = Object.assign({}, secrets[profile.id] || {});
+      var isVault = !!profile.inVault;
+      if (isVault && !secretsVault) throw new AppError('VAULT_LOCKED', '保险箱已锁定，请输入主密码解锁');
+      var sourceMap = isVault ? secretsVault : secretsNormal;
+      var secret;
+      if (prev) {
+        // 在保险箱与普通区之间移动时，凭据跟随连接一起迁移
+        var prevMap = prev.inVault ? secretsVault : secretsNormal;
+        secret = Object.assign({}, (prevMap && prevMap[profile.id]) || {});
+      } else {
+        secret = Object.assign({}, sourceMap[profile.id] || {});
+      }
       if (profile.authType === 'password') {
         delete secret.passphrase;
         if (profile.passwordFrom) {
@@ -775,8 +1186,10 @@ class Vault {
         delete secret.password;
         delete secret.passphrase;
       }
-      if (Object.keys(secret).length > 0) secrets[profile.id] = secret;
-      else delete secrets[profile.id];
+      if (Object.keys(secret).length > 0) sourceMap[profile.id] = secret;
+      else delete sourceMap[profile.id];
+      if (isVault) delete secretsNormal[profile.id];
+      else if (secretsVault) delete secretsVault[profile.id];
 
       if (prev) {
         var idx = connections.findIndex(function (c) { return c.id === profile.id; });
@@ -792,7 +1205,10 @@ class Vault {
       var delSet = {};
       plan.deleteIds.forEach(function (id) { delSet[id] = true; });
       connections = connections.filter(function (c) { return !delSet[c.id]; });
-      plan.deleteIds.forEach(function (id) { delete secrets[id]; });
+      plan.deleteIds.forEach(function (id) {
+        delete secretsNormal[id];
+        if (secretsVault) delete secretsVault[id];
+      });
       counts.deleted = plan.deleteIds.length;
     }
 
@@ -804,9 +1220,16 @@ class Vault {
       var src = finalById[c.passwordFrom];
       if (!src || src.id === c.id || src.authType !== 'password') c.passwordFrom = '';
     });
+    try {
+      this._validateShareRefs(connections);
+    } catch (e) {
+      if (e instanceof AppError) throw new AppError('BATCH_INVALID', e.message, { errors: [e.message] });
+      throw e;
+    }
 
-    this.payload.connections = connections;
-    this.payload.secrets = secrets;
+    this.normalPayload.connections = connections;
+    this.normalPayload.secrets = secretsNormal;
+    if (secretsVault && this.vaultPayload) this.vaultPayload.secrets = secretsVault;
     this._writeFile();
     MyLog.info('connections batch applied', counts);
     return counts;
@@ -815,11 +1238,12 @@ class Vault {
   /** 仅主进程内部使用，用于建立 SSH 连接 */
   getConnectionForConnect(id) {
     this._requireUnlocked();
-    var c = this.payload.connections.find(function (x) { return x.id === id; });
+    var c = this._findConnection(id);
     if (!c) throw new AppError('NOT_FOUND', '连接不存在或已被删除');
+    if (this._requiresVault(c)) this._requireVaultUnlocked();
     var profile = Object.assign({}, c);
-    var secret = Object.assign({}, this.payload.secrets[c.id] || {});
-    if (profile.authType === 'password' && profile.passwordFrom) {
+    var secret = Object.assign({}, this._secretMapFor(c, false)[c.id] || {});
+    if ((profile.authType || 'password') === 'password' && profile.passwordFrom) {
       var shared = this._passwordFor(profile);
       if (shared) secret.password = shared;
     }
@@ -836,7 +1260,7 @@ class Vault {
     var normPort = parseInt(port, 10) || 22;
     var normUser = String(username || '').trim();
     if (!normHost) return null;
-    var matches = this.payload.connections.filter(function (c) {
+    var matches = this.normalPayload.connections.filter(function (c) {
       if ((c.protocol || 'ssh') !== 'ssh') return false;
       var h = String(c.host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
       return h === normHost && (parseInt(c.port, 10) || 22) === normPort;

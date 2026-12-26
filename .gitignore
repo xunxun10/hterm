@@ -1,6 +1,9 @@
 # Dependencies
 node_modules/
 
+# Runtime data
+dist.files.md5*.txt
+
 # Build outputs
 dist/
 out/

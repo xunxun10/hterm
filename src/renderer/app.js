@@ -23,6 +23,18 @@
 
   function el(tag, attrs, children) { return UI.el(tag, attrs, children); }
 
+  var LOCK_ICON_SVG = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></svg>';
+  function lockIcon(extraClass, title) {
+    var span = el('span', { className: 'lock-icon-wrap' + (extraClass ? ' ' + extraClass : ''), title: title || '' });
+    span.innerHTML = LOCK_ICON_SVG;
+    return span;
+  }
+
+  var vaultUnlockPrompt = null;
+  function connectionNeedsVault(c) {
+    return !!(c && (c.inVault || c.requiresVault));
+  }
+
   function debounce(fn, ms) {
     var timer = null;
     return function () {
@@ -79,13 +91,20 @@
     bindStaticEvents();
     api.onEvent(handleEvent);
 
-    var infoRes = await call('app:info');
+    // 并行获取启动所需信息，减少串行 IPC 等待
+    var initResults = await Promise.all([
+      call('app:info'),
+      call('local:shortcuts'),
+      call('ui:get'),
+      call('vault:status')
+    ]);
+    var infoRes = initResults[0];
     if (infoRes.ok) App.appInfo = infoRes.data;
     else App.appInfo = { home: '', platform: '', isWindows: false, agentPath: '', shortcuts: [], version: '', electron: '', chrome: '', node: '', arch: '', dataDir: '', logDir: '' };
-    var sc = await call('local:shortcuts');
+    var sc = initResults[1];
     if (sc.ok) App.shortcuts = sc.data || [];
 
-    var pref = await call('ui:get');
+    var pref = initResults[2];
     if (pref.ok && pref.data) {
       App.minimalMode = !!pref.data.minimalMode;
       App.theme = normalizeTheme(pref.data.theme);
@@ -95,9 +114,9 @@
     applyTheme();
     applyMinimalMode();
 
-    var st = await call('vault:status');
+    var st = initResults[3];
     if (!st.ok) {
-      UI.toast('读取保险库状态失败：' + (st.error && st.error.message), 'error');
+      UI.toast('读取保险箱状态失败：' + (st.error && st.error.message), 'error');
       return;
     }
     App.vaultStatus = st.data;
@@ -121,7 +140,7 @@
     if (App.els['btn-new-conn-top']) App.els['btn-new-conn-top'].addEventListener('click', function () { openConnectionDialog(null); });
     if (App.els['btn-batch-conn']) App.els['btn-batch-conn'].addEventListener('click', openBatchConnectionsModal);
     if (App.els['btn-select-conn']) App.els['btn-select-conn'].addEventListener('click', function () {
-      if (!App.vaultStatus || App.vaultStatus.locked) { UI.toast('请先解锁保险库', 'info'); return; }
+      if (!App.vaultStatus || App.vaultStatus.locked) { UI.toast('请先解锁保险箱', 'info'); return; }
       App.selectMode = !App.selectMode;
       App.selectedConnIds = {};
       renderSidebar();
@@ -148,7 +167,9 @@
     if (App.els['tabbar-transfer-btn']) App.els['tabbar-transfer-btn'].addEventListener('click', openTransferForActiveTab);
     App.els['btn-vault-pill'].addEventListener('click', function () {
       if (App.vaultStatus && App.vaultStatus.locked) showUnlockModal(App.vaultStatus);
-      else openSecurityModal();
+      else if (App.vaultStatus && App.vaultStatus.hasMaster && App.vaultStatus.vaultLocked) {
+        ensureVaultUnlocked().then(function (ok) { if (ok) openSecurityModal(); });
+      } else openSecurityModal();
     });
     App.els['btn-lock'].addEventListener('click', lockVault);
     App.els['btn-open-logs'].addEventListener('click', async function () {
@@ -174,6 +195,7 @@
       case 'sftp:closed': App.sftpTabs.handleClosed(payload); break;
       case 'transfer:update': onTransferUpdate(payload); break;
       case 'ssh:links-available': drainSshLinks(); break;
+      case 'vault:auto-locked': onVaultAutoLocked(payload); break;
       default: break;
     }
   }
@@ -394,7 +416,7 @@
     openActionMenu([
       { icon: '设', label: '设置', action: function () { openSettingsModal('general'); } },
       { icon: '安', label: '安全设置', action: openSecurityModal },
-      { icon: '锁', label: '锁定保险库', disabled: locked, action: function () { lockVault(); } },
+      { icon: '锁', label: '锁定保险箱', disabled: locked || !App.vaultStatus || !App.vaultStatus.hasMaster || !!App.vaultStatus.vaultLocked, action: function () { lockVault(); } },
       { icon: '志', label: '打开日志目录', action: function () { openSystemDir('system:open-log-dir'); } },
       { separator: true },
       { icon: '退', label: '退出极简模式', action: function () { App.setMinimalMode(false); } }
@@ -513,7 +535,7 @@
     var list = f.list;
     list.innerHTML = '';
     if (locked) {
-      list.appendChild(el('div', { className: 'conn-filter-empty', text: '保险库已锁定，解锁后可搜索并打开连接。' }));
+      list.appendChild(el('div', { className: 'conn-filter-empty', text: '保险箱已锁定，解锁后可搜索并打开连接。' }));
       return;
     }
     if (!App.connections.length) {
@@ -534,11 +556,13 @@
         el('span', { className: 'conn-filter-main' }, [
           el('span', { className: 'conn-filter-name' }, [
             el('span', { className: 'proto-chip proto-' + proto, text: protocolLabel(c) }),
-            el('span', { text: c.name || c.host })
+            el('span', { text: c.name || c.host }),
+            connectionNeedsVault(c) ? lockIcon('conn-lock', c.inVault ? '已放入保险箱，打开时需解锁保险箱' : '共用保险箱中的密码，打开时需解锁保险箱') : null
           ]),
           el('span', { className: 'conn-filter-sub mono', text: connTarget(c) })
         ]),
         el('span', { className: 'conn-filter-meta' }, [
+          connectionNeedsVault(c) ? el('span', { className: 'mini-chip', text: '保险箱' }) : null,
           c.group ? el('span', { className: 'mini-chip', text: c.group }) : null,
           open ? el('span', { className: 'mini-chip saved', text: '已打开' }) : null
         ])
@@ -562,7 +586,14 @@
     if (!App.vaultStatus || App.vaultStatus.locked) { showUnlockModal(App.vaultStatus); return; }
     var existing = null;
     App.tabs.forEach(function (t) { if (t.type === 'term' && t.connectionId === c.id) existing = t; });
-    if (existing) { App.activateTab(existing.id); return; }
+    if (existing) {
+      if (connectionNeedsVault(c) && App.vaultStatus.vaultLocked) {
+        ensureConnectionUnlocked(c).then(function (ready) { if (ready) App.activateTab(existing.id); });
+        return;
+      }
+      App.activateTab(existing.id);
+      return;
+    }
     openConnection(c);
   }
 
@@ -646,7 +677,7 @@
     }
   }
 
-  // ==================== 保险库状态 / UI ====================
+  // ==================== 保险箱状态 / UI ====================
 
   function isSecureLevel(status) {
     return !!(status && (status.hasMaster || status.unlockMode === 'master'));
@@ -659,10 +690,15 @@
 
   function modeDetail(status) {
     if (!status) return '';
-    if (status.locked) return '保险库已锁定，内存中的密码已清除。';
-    if (isSecureLevel(status)) return '安全级别为安全模式：已设置主密码，每次启动软件都需要输入主密码解密保险库。';
-    if (status.unlockMode === 'safe_storage') return '安全级别为“需加固”：未设置主密码，启动时使用操作系统安全存储自动解密（' + (status.safeBackend || 'system') + '）。它只能防止凭据明文落盘，不能防御本机恶意程序；设置主密码可提升为安全模式。';
-    return '安全级别为“需加固”：未设置主密码，启动时使用设备绑定的 AES-256-GCM 自动解密。设备绑定只能防止凭据以明文落盘，不能替代主密码；设置主密码可提升为安全模式。';
+    if (status.locked) return '保险箱已锁定，内存中的凭据已清除。';
+    if (isSecureLevel(status)) {
+      if (status.vaultLocked) {
+        return '安全级别为安全模式：主密码用于保护保险箱中的连接。普通连接可直接打开；打开保险箱连接时才需要输入主密码解密，解锁 12 小时后自动锁定。';
+      }
+      return '安全级别为安全模式：保险箱已解锁，12 小时后自动锁定。普通连接无需主密码；打开其他保险箱连接时会复用本次解锁。';
+    }
+    if (status.normalUnlockMode === 'safe_storage' || status.unlockMode === 'safe_storage') return '安全级别为“需加固”：未设置主密码，普通连接与保险箱均使用操作系统安全存储自动解密（' + (status.safeBackend || 'system') + '）。它只能防止凭据明文落盘，不能防御本机恶意程序；设置主密码可保护放入保险箱的连接。';
+    return '安全级别为“需加固”：未设置主密码，普通连接与保险箱均使用设备绑定的 AES-256-GCM 自动解密。设备绑定只能防止凭据以明文落盘，不能替代主密码；设置主密码可保护放入保险箱的连接。';
   }
 
   function updateVaultPill(status) {
@@ -671,19 +707,25 @@
     var btn = App.els['btn-vault-pill'];
     var lockBtn = App.els['btn-lock'];
     if (!pill) return;
-    pill.classList.toggle('locked', !!status.locked);
-    pill.classList.toggle('unlocked', !status.locked);
-    pill.classList.toggle('general', !status.locked && !isSecureLevel(status));
-    pill.querySelector('.pill-text').textContent = status.locked ? '已锁定' : ('已解锁 · ' + securityLevelLabel(status));
-    btn.title = modeDetail(status);
-    lockBtn.disabled = !!status.locked;
+    var normalLocked = !!status.locked;
+    var vaultLocked = !normalLocked && !!status.vaultLocked;
+    var vaultUnlocked = !normalLocked && !status.vaultLocked;
+    pill.classList.toggle('locked', !vaultUnlocked);
+    pill.classList.toggle('unlocked', vaultUnlocked);
+    pill.classList.toggle('general', false);
+    pill.querySelector('.pill-text').textContent = vaultUnlocked ? '保险箱已解锁' : '保险箱已锁定';
+    if (normalLocked) btn.title = '保险箱已锁定，请先解锁';
+    else if (vaultLocked) btn.title = status.hasMaster ? '保险箱已锁定，打开保险箱连接时输入主密码解锁' : '保险箱已锁定，点击自动解锁';
+    else btn.title = '保险箱已解锁' + (status.hasMaster ? '，12 小时后自动锁定' : '');
+    lockBtn.disabled = normalLocked || vaultLocked || !status.hasMaster;
+    lockBtn.title = !status.hasMaster ? '未设置主密码，保险箱使用自动解锁' : (vaultLocked ? '保险箱已锁定' : '锁定保险箱');
     var newBtn = App.els['btn-new-conn'];
     var newTop = App.els['btn-new-conn-top'];
-    if (newBtn) newBtn.disabled = !!status.locked;
-    if (newTop) newTop.disabled = !!status.locked;
+    if (newBtn) newBtn.disabled = normalLocked;
+    if (newTop) newTop.disabled = normalLocked;
     var selectBtn = App.els['btn-select-conn'];
-    if (selectBtn) selectBtn.disabled = !!status.locked;
-    if (status.locked) { App.selectMode = false; App.selectedConnIds = {}; }
+    if (selectBtn) selectBtn.disabled = normalLocked;
+    if (normalLocked) { App.selectMode = false; App.selectedConnIds = {}; }
   }
 
   async function onUnlocked(status, opts) {
@@ -722,43 +764,116 @@
 
   async function lockVault() {
     if (!App.vaultStatus || App.vaultStatus.locked) return;
+    if (!App.vaultStatus.hasMaster) { UI.toast('未设置主密码，保险箱使用自动解锁', 'info'); return; }
+    if (App.vaultStatus.vaultLocked) { UI.toast('保险箱已锁定', 'info'); return; }
     var ok = await UI.confirmDialog({
-      title: '锁定保险库',
-      message: '锁定后将断开所有 SSH/SFTP 连接、取消进行中的传输，并清除内存中的密码。',
+      title: '锁定保险箱',
+      message: '锁定后将关闭保险箱连接对应的会话、取消相关传输，并清除内存中的保险箱密码；普通连接不受影响。',
       confirmText: '锁定'
     });
     if (!ok) return;
     var res = await call('vault:lock');
     if (!res.ok) { UI.toast(res.error.message, 'error'); return; }
     updateVaultPill(res.data);
-    App.pendingSshLinks = [];
-    resetWorkspace();
-    showUnlockModal(res.data);
+    await loadConnections();
+    renderWelcome();
+    UI.toast('保险箱已锁定，普通连接不受影响', 'success');
+  }
+
+  // 保险箱主密码解锁满 12 小时后由主进程自动锁定
+  function onVaultAutoLocked(status) {
+    if (status) updateVaultPill(status);
+    UI.toast('保险箱已自动锁定，打开保险箱连接时需重新输入主密码', 'info');
+    loadConnections();
+    renderWelcome();
+  }
+
+  function ensureVaultUnlocked() {
+    if (!App.vaultStatus || App.vaultStatus.locked) return Promise.resolve(false);
+    if (!App.vaultStatus.vaultLocked) return Promise.resolve(true);
+    if (vaultUnlockPrompt) return vaultUnlockPrompt;
+    if (!App.vaultStatus.hasMaster) {
+      vaultUnlockPrompt = (async function () {
+        var res = await call('vault:unlock-auto');
+        vaultUnlockPrompt = null;
+        if (!res.ok || !res.data || res.data.locked || res.data.vaultLocked) {
+          UI.toast((res.error && res.error.message) || (res.data && res.data.lastAutoError) || '无法自动解锁保险箱', 'error');
+          return false;
+        }
+        updateVaultPill(res.data);
+        await loadConnections();
+        return true;
+      })();
+      return vaultUnlockPrompt;
+    }
+    vaultUnlockPrompt = new Promise(function (resolve) {
+      var modal = null;
+      var settled = false;
+      var busy = false;
+      function finish(ok) {
+        if (settled) return;
+        settled = true;
+        vaultUnlockPrompt = null;
+        if (modal && !modal.closed) modal.close();
+        resolve(ok);
+      }
+      var input = el('input', { className: 'input', id: 'vault-unlock-input', type: 'password', placeholder: '请输入主密码', autocomplete: 'off', 'data-autofocus': '' });
+      var errEl = el('div', { className: 'form-error' });
+      var cancelBtn = el('button', { className: 'btn', type: 'button', text: '取消' });
+      var submitBtn = el('button', { className: 'btn btn-primary', type: 'button', text: '解锁' });
+      async function submit() {
+        if (busy) return;
+        var pwd = input.value;
+        if (!pwd) { errEl.textContent = '请输入主密码'; input.focus(); return; }
+        busy = true;
+        submitBtn.disabled = true;
+        var res = await call('vault:unlock-master', { password: pwd });
+        busy = false;
+        submitBtn.disabled = false;
+        if (!res.ok) {
+          errEl.textContent = res.error.message || '解锁失败';
+          input.value = '';
+          input.focus();
+          return;
+        }
+        updateVaultPill(res.data);
+        await loadConnections();
+        UI.toast('保险箱已解锁，12 小时后自动锁定', 'success', 2200);
+        finish(true);
+      }
+      submitBtn.addEventListener('click', function () { submit(); });
+      cancelBtn.addEventListener('click', function () { finish(false); });
+      input.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+      var content = el('div', { className: 'vault-unlock-box' }, [
+        el('div', { className: 'alert alert-info', text: '该连接已放入保险箱，需要输入主密码解密后才能打开。' }),
+        el('label', { className: 'field' }, [el('span', { className: 'field-label', text: '主密码' }), input]),
+        errEl
+      ]);
+      modal = UI.showModal({
+        title: '解锁保险箱', content: content,
+        footer: [cancelBtn, submitBtn],
+        dismissible: true, className: 'modal-narrow',
+        onClose: function () { if (!settled) { settled = true; vaultUnlockPrompt = null; resolve(false); } }
+      });
+    });
+    return vaultUnlockPrompt;
+  }
+
+  async function ensureConnectionUnlocked(c) {
+    if (!App.vaultStatus || App.vaultStatus.locked) { UI.toast('请先解锁保险箱', 'info'); return null; }
+    if (!connectionNeedsVault(c)) return c;
+    if (!App.vaultStatus.vaultLocked) {
+      return (App.connections || []).find(function (x) { return x.id === c.id; }) || c;
+    }
+    var ok = await ensureVaultUnlocked();
+    if (!ok) return null;
+    return (App.connections || []).find(function (x) { return x.id === c.id; }) || c;
   }
 
   function showUnlockModal(status) {
     var modal = null;
     var current = status;
     var busy = false;
-
-    function submitMaster() {
-      if (busy) return;
-      var input = modal.body.querySelector('#unlock-master-input');
-      var errEl = modal.body.querySelector('.form-error');
-      var pwd = input ? input.value : '';
-      if (!pwd) { if (errEl) errEl.textContent = '请输入主密码'; if (input) input.focus(); return; }
-      busy = true;
-      call('vault:unlock-master', { password: pwd }).then(async function (res) {
-        busy = false;
-        if (!res.ok) {
-          if (errEl) errEl.textContent = res.error.message || '解锁失败';
-          if (input) { input.value = ''; input.focus(); }
-          return;
-        }
-        modal.close();
-        await onUnlocked(res.data);
-      });
-    }
 
     async function tryAuto() {
       if (busy) return;
@@ -775,40 +890,35 @@
     }
 
     function render(errMsg) {
-      modal.setTitle(current.hasMaster ? '输入主密码解锁' : '解锁保险库');
+      modal.setTitle(current.canAutoUnlock ? '解锁保险箱' : '无法解锁保险箱');
       modal.body.innerHTML = '';
       var box = el('div', { className: 'unlock-box' });
       box.appendChild(el('div', { className: 'unlock-hero' }, [
         el('div', { className: 'unlock-icon', text: '🔒' }),
         el('div', {}, [
-          el('div', { className: 'unlock-title', text: current.hasMaster ? '保险库已设置主密码' : '保险库已锁定' }),
+          el('div', { className: 'unlock-title', text: current.canAutoUnlock ? '保险箱已锁定' : (current.hasMaster ? '普通连接区无法自动解锁' : '保险箱已锁定') }),
           el('div', { className: 'unlock-desc', text: modeDetail(current) })
         ])
       ]));
       if (errMsg) box.appendChild(el('div', { className: 'alert alert-danger', text: errMsg }));
-      if (current.hasMaster) {
-        var input = el('input', { className: 'input', id: 'unlock-master-input', type: 'password', placeholder: '请输入主密码', autocomplete: 'off', 'data-autofocus': '' });
-        input.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); submitMaster(); } });
-        box.appendChild(el('label', { className: 'field' }, [el('span', { className: 'field-label', text: '主密码' }), input]));
-        box.appendChild(el('div', { className: 'form-error' }));
+      if (current.canAutoUnlock) {
         var row = el('div', { className: 'modal-actions' });
-        row.appendChild(el('button', { className: 'btn btn-primary', type: 'button', text: '解锁', onclick: submitMaster }));
+        row.appendChild(el('button', { className: 'btn btn-primary', type: 'button', text: '自动解锁', onclick: tryAuto }));
         box.appendChild(row);
-      } else if (current.canAutoUnlock) {
-        var row2 = el('div', { className: 'modal-actions' });
-        row2.appendChild(el('button', { className: 'btn btn-primary', type: 'button', text: '自动解锁', onclick: tryAuto }));
-        box.appendChild(row2);
       } else {
-        box.appendChild(el('div', { className: 'alert alert-warning', text: '无法自动解锁且未设置主密码，无法进入保险库。请恢复数据目录中可用的 vault.json 备份，或退出后手动移除该文件以重新开始。' }));
+        var warningText = current.hasMaster
+          ? '普通连接区自动解锁失败。主密码仅保护保险箱区，无法恢复普通连接区数据。请先恢复系统安全存储或设备环境后重启；也可以恢复数据目录中可用的 vault.json 备份，或退出后手动移除该文件以重新开始。'
+          : '无法自动解锁且未设置主密码，无法进入保险箱。请恢复数据目录中可用的 vault.json 备份，或退出后手动移除该文件以重新开始。';
+        box.appendChild(el('div', { className: 'alert alert-warning', text: warningText }));
       }
       modal.body.appendChild(box);
       setTimeout(function () {
-        var f = modal.body.querySelector('[data-autofocus], .btn-primary');
+        var f = modal.body.querySelector('.btn-primary');
         if (f) { try { f.focus(); } catch (e) {} }
       }, 30);
     }
 
-    modal = UI.showModal({ title: '解锁保险库', content: '', dismissible: false, footer: false, className: 'modal-narrow' });
+    modal = UI.showModal({ title: '解锁保险箱', content: '', dismissible: false, footer: false, className: 'modal-narrow' });
     render('');
   }
 
@@ -829,18 +939,20 @@
         el('div', { className: 'mode-badge ' + (secure ? 'secure' : 'general'), text: (secure ? '' : '⚠ ') + '安全级别：' + securityLevelLabel(current) }),
         el('div', { className: 'mode-desc', text: modeDetail(current) }),
         secure ? null : el('div', { className: 'mode-warning', text: '⚠ 建议设置主密码：自动解锁无法防御已控制当前用户会话的恶意程序（例如调用系统解密接口、读取进程内存或记录键盘输入）。' }),
-        el('div', { className: 'mode-foot', text: '解锁方式：' + (secure ? '主密码（每次启动必须输入）' : (current.unlockMode === 'safe_storage' ? '系统安全存储自动解锁' : '设备绑定自动解锁（兼容模式）')) })
+        el('div', { className: 'mode-foot', text: '解锁方式：' + (secure
+          ? (current.vaultLocked ? '主密码（保险箱当前已锁定，打开保险箱连接时输入主密码解密）' : '主密码（保险箱已解锁，12 小时后自动锁定）')
+          : ((current.normalUnlockMode || current.unlockMode) === 'safe_storage' ? '系统安全存储自动解锁' : '设备绑定自动解锁')) })
       ]);
       wrap.appendChild(mode);
       if (msg) wrap.appendChild(el('div', { className: 'alert ' + (isError ? 'alert-danger' : 'alert-info'), text: msg }));
 
       if (!current.hasMaster) {
         wrap.appendChild(el('div', { className: 'section-label', text: '设置主密码' }));
-        wrap.appendChild(el('p', { className: 'muted', text: '设置主密码后，每次打开软件都必须输入主密码才能解密保险库。主密码本身不会被保存，至少 8 个字符。' }));
+        wrap.appendChild(el('p', { className: 'muted', text: '设置主密码后，只有放入保险箱的连接在打开时才需要输入主密码解密，解锁 12 小时后自动锁定；普通连接无需主密码。主密码本身不会被保存，至少 8 个字符。' }));
         var p1 = el('input', { className: 'input', type: 'password', placeholder: '新主密码（至少 8 个字符）', autocomplete: 'new-password' });
         var p2 = el('input', { className: 'input', type: 'password', placeholder: '再次输入新主密码', autocomplete: 'new-password' });
         var err1 = el('div', { className: 'form-error' });
-        wrap.appendChild(el('div', { className: 'form-grid' }, [
+        wrap.appendChild(el('div', { className: 'form-grid two' }, [
           el('label', { className: 'field' }, [el('span', { className: 'field-label', text: '新主密码' }), p1]),
           el('label', { className: 'field' }, [el('span', { className: 'field-label', text: '确认主密码' }), p2])
         ]));
@@ -856,24 +968,27 @@
           setBtn.disabled = false;
           if (!res.ok) { err1.textContent = res.error.message; return; }
           current = res.data; updateVaultPill(current);
-          UI.toast('主密码已设置，下次启动时需要输入主密码', 'success');
-          render('主密码已设置。下次启动软件时将要求输入主密码解锁。', false);
+          UI.toast('主密码已设置，打开保险箱连接时需要输入主密码', 'success');
+          render('主密码已设置。放入保险箱的连接在打开时才需要输入主密码解密；普通连接不受影响。', false);
         });
         wrap.appendChild(el('div', { className: 'modal-actions' }, [setBtn]));
       } else {
         wrap.appendChild(el('div', { className: 'section-label', text: '修改主密码' }));
+        if (current.vaultLocked) {
+          wrap.appendChild(el('p', { className: 'muted', text: '保险箱当前已锁定，修改或移除主密码时会先校验当前主密码并解锁保险箱。' }));
+        }
         var c1 = el('input', { className: 'input', type: 'password', placeholder: '当前主密码', autocomplete: 'off' });
         var n1 = el('input', { className: 'input', type: 'password', placeholder: '新主密码（至少 8 个字符）', autocomplete: 'new-password' });
         var n2 = el('input', { className: 'input', type: 'password', placeholder: '再次输入新主密码', autocomplete: 'new-password' });
         var err2 = el('div', { className: 'form-error' });
         wrap.appendChild(el('label', { className: 'field' }, [el('span', { className: 'field-label', text: '当前主密码' }), c1]));
-        wrap.appendChild(el('div', { className: 'form-grid' }, [
+        wrap.appendChild(el('div', { className: 'form-grid two' }, [
           el('label', { className: 'field' }, [el('span', { className: 'field-label', text: '新主密码' }), n1]),
           el('label', { className: 'field' }, [el('span', { className: 'field-label', text: '确认新主密码' }), n2])
         ]));
         wrap.appendChild(err2);
         var changeBtn = el('button', { className: 'btn btn-primary', type: 'button', text: '修改主密码' });
-        var removeBtn = el('button', { className: 'btn', type: 'button', text: '移除主密码，恢复自动解锁' });
+        var removeBtn = el('button', { className: 'btn', type: 'button', text: '移除', title: '移除主密码，恢复自动解锁' });
         changeBtn.addEventListener('click', async function () {
           err2.textContent = '';
           if (!c1.value) { err2.textContent = '请输入当前主密码'; c1.focus(); return; }
@@ -884,17 +999,15 @@
           changeBtn.disabled = false;
           if (!res.ok) { err2.textContent = res.error.message; return; }
           current = res.data; updateVaultPill(current);
-          UI.toast('主密码已修改，下次启动请使用新主密码', 'success');
+          UI.toast('主密码已修改，打开保险箱连接时请使用新主密码', 'success');
           render('主密码已修改。', false);
         });
         removeBtn.addEventListener('click', async function () {
           err2.textContent = '';
           if (!c1.value) { err2.textContent = '移除主密码需要先输入当前主密码'; c1.focus(); return; }
           var ok = await UI.confirmDialog({
-            title: '移除主密码', message: '移除后将恢复自动解锁。',
-            detail: current.unlockMode === 'master' && current.autoModes && current.autoModes.length === 0
-              ? '移除后会自动启用系统安全存储或设备绑定自动解锁，下次启动无需输入主密码。'
-              : '下次启动将自动解密保险库，不再要求输入主密码。',
+            title: '移除主密码', message: '移除后保险箱将恢复自动解锁。',
+            detail: '移除后不再需要主密码，原保险箱中的连接与凭据会继续使用系统安全存储或设备绑定自动加密保存。',
             confirmText: '移除主密码', danger: true
           });
           if (!ok) return;
@@ -903,23 +1016,23 @@
           removeBtn.disabled = false;
           if (!res.ok) { err2.textContent = res.error.message; return; }
           current = res.data; updateVaultPill(current);
-          UI.toast('已移除主密码，下次启动自动解锁', 'success');
-          render('主密码已移除，下次启动将自动解锁。', false);
+          UI.toast('已移除主密码，保险箱恢复自动解锁', 'success');
+          render('主密码已移除，保险箱恢复自动解锁，不再需要输入主密码。', false);
         });
-        wrap.appendChild(el('div', { className: 'modal-actions left' }, [changeBtn, removeBtn]));
+        wrap.appendChild(el('div', { className: 'modal-actions' }, [removeBtn, changeBtn]));
       }
 
       modal.body.appendChild(wrap);
     }
 
-    modal = UI.showModal({ title: '保险库与安全设置', content: '', dismissible: true, footer: false, className: 'modal-wide' });
+    modal = UI.showModal({ title: '保险箱与安全设置', content: '', dismissible: true, footer: false, className: 'modal-wide' });
     render('', false);
   }
 
   // ==================== 批量设置连接 ====================
 
   async function openBatchConnectionsModal() {
-    if (!App.vaultStatus || App.vaultStatus.locked) { UI.toast('请先解锁保险库', 'info'); return; }
+    if (!App.vaultStatus || App.vaultStatus.locked) { UI.toast('请先解锁保险箱', 'info'); return; }
     var exp = await call('connections:batch-export');
     if (!exp.ok) { UI.toast('读取连接失败：' + ((exp.error && exp.error.message) || '未知错误'), 'error'); return; }
     var initialText = (exp.data && exp.data.text) || '';
@@ -938,9 +1051,10 @@
     var content = el('div', { className: 'batch-box' }, [
       el('div', { className: 'alert alert-info' }, [
         el('p', { text: '每行一个连接，列之间用 | 或 Tab 分隔（可从 Excel 直接粘贴），# 开头为注释。列顺序：' }),
-        el('div', { className: 'batch-cols mono', text: 'id | 名称 | 分组 | 主机 | 端口 | 用户名 | 认证方式 | 私钥路径 | Agent路径 | 密码 | 密码同' }),
+        el('div', { className: 'batch-cols mono', text: 'id | 名称 | 分组 | 主机 | 端口 | 用户名 | 认证方式 | 私钥路径 | Agent路径 | 密码 | 密码同 | 保险箱' }),
         el('p', { text: '认证方式：password / key / agent。密码列留空表示不修改（新连接则不保存），填 - 清除已保存密码，其他内容设为新密码。' }),
-        el('p', { text: '密码同：填写另一个连接的 id、名称、用户名@主机 或 主机，多个主机即可共用同一密码；来源连接修改密码后，共用主机自动同步。id 留空表示新建连接，已有连接请保留 id。' })
+        el('p', { text: '保险箱：填 Y 放入保险箱（打开时需输入主密码解密），填 N 为普通连接；留空保持不变（新连接默认 N）。' }),
+        el('p', { text: '密码同：只接受 用户名@主机（例如 root@10.0.0.1），多个主机即可共用同一密码；来源连接修改密码后，共用主机自动同步。id 留空表示新建连接，已有连接请保留 id。' })
       ]),
       textarea,
       el('label', { className: 'checkline batch-delete' }, [deleteCheck, ' 删除文本中被移除的已有连接（不勾选时，移除行不会删除已有连接）']),
@@ -963,6 +1077,10 @@
       }
       saveBtn.disabled = true;
       var res = await call('connections:batch-save', { text: textarea.value, deleteMissing: deleteCheck.checked });
+      if (!res.ok && res.error && res.error.code === 'VAULT_LOCKED') {
+        var unlocked = await ensureVaultUnlocked();
+        if (unlocked) res = await call('connections:batch-save', { text: textarea.value, deleteMissing: deleteCheck.checked });
+      }
       saveBtn.disabled = false;
       if (!res.ok) {
         var err = res.error || {};
@@ -978,7 +1096,7 @@
     modal = UI.showModal({
       title: '批量设置连接',
       content: content,
-      footer: [reloadBtn, el('span', { className: 'grow' }), cancelBtn, saveBtn],
+      footer: [reloadBtn, cancelBtn, saveBtn],
       dismissible: true,
       className: 'modal-wide modal-batch'
     });
@@ -1088,9 +1206,11 @@
     var info = App.appInfo || {};
     var st = App.vaultStatus || {};
     var locked = !!st.locked;
+    var vaultLocked = !locked && !!st.vaultLocked;
+    var statusText = locked ? '已锁定' : (st.hasMaster && vaultLocked ? '保险箱已锁定' : '已解锁');
     return el('div', { className: 'settings-content' }, [
       el('div', { className: 'settings-heading', text: '通用' }),
-      el('p', { className: 'settings-lead', text: '切换主题皮肤，查看保险库状态，以及应用数据和日志的保存位置。' }),
+      el('p', { className: 'settings-lead', text: '切换主题皮肤，查看保险箱状态，以及应用数据和日志的保存位置。' }),
 
       el('div', { className: 'settings-block-title', text: '外观' }),
       el('div', { className: 'settings-card' }, [
@@ -1103,12 +1223,12 @@
       el('div', { className: 'settings-block-title', text: '浏览器唤起' }),
       buildSshProtocolCard(),
 
-      el('div', { className: 'settings-block-title', text: '保险库' }),
+      el('div', { className: 'settings-block-title', text: '保险箱' }),
       el('div', { className: 'settings-card' }, [
         el('div', { className: 'settings-status-row' }, [
           el('span', { className: 'status-dot ' + (locked ? 'status-closed' : 'status-connected') }),
-          el('strong', { text: locked ? '已锁定' : '已解锁' }),
-          el('span', { className: 'mini-chip' + (locked ? '' : (isSecureLevel(st) ? ' saved' : ' warn')), text: locked ? '需要解锁' : securityLevelLabel(st) })
+          el('strong', { text: statusText }),
+          el('span', { className: 'mini-chip' + (locked ? '' : (isSecureLevel(st) && !vaultLocked ? ' saved' : ' warn')), text: locked ? '需要解锁' : (st.hasMaster && vaultLocked ? '安全模式 · 待解锁' : securityLevelLabel(st)) })
         ]),
         el('p', { className: 'muted small', text: modeDetail(st) }),
         el('div', { className: 'settings-actions' }, [
@@ -1175,7 +1295,7 @@
       el('div', { className: 'settings-block-title', text: '常见问题' }),
       el('div', { className: 'help-faq-list' }, [
         helpFaq('首次连接时为什么要确认主机指纹？', 'HTerm 使用 ~/.ssh/known_hosts 校验主机身份。首次连接会显示 SHA-256 指纹，核对无误后点击“信任并继续”；如果之后指纹发生变化，会中止连接并给出警告，防止中间人攻击。'),
-        helpFaq('密码和私钥口令保存在哪里？', '勾选保存的凭据只会加密写入主进程管理的保险库，界面中不会回显明文。未设置主密码时使用系统安全存储或设备绑定自动解锁；也可以在“安全设置”中设置主密码。'),
+        helpFaq('密码和私钥口令保存在哪里？', '输入的密码和私钥口令默认自动加密写入主进程管理的保险箱，界面中不会回显明文；留空则不保存，每次连接时再询问。普通连接使用系统安全存储或设备绑定自动解锁；勾选“放入保险箱”的连接由主密码保护，启动时不要求输入主密码，打开这些连接时才按需输入主密码解锁，解锁 12 小时后自动锁定。'),
         helpFaq('传输时遇到同名文件怎么办？', '传输队列会弹出冲突处理窗口，可以逐项选择跳过、自动重命名或覆盖，也可以勾选“对本任务后续所有冲突使用相同处理方式”。'),
         helpFaq('标签栏右侧的搜索框和 ⇅ 图标有什么用？', '直接在搜索框输入名称、主机、用户名、分组或端口，下方实时列出匹配的连接（点击后列出全部，不弹出额外输入框），输入数字时优先显示主机末段数字完全匹配的连接，点击或按 Enter 即可打开连接（已有终端标签时直接切换）；⇅ 图标为当前 SSH 标签在终端下方打开并同步当前目录的文件传输面板。原标签下方的信息条已省略，右键标签可以清屏、重连或关闭标签。'),
         helpFaq('如何切换主题皮肤？', '打开“设置 → 通用”，在“外观”中选择“深色”或“淡色”即可立即切换；选择会保存到数据目录的 ui-state.json，重启后自动恢复，终端配色也会同步切换。'),
@@ -1413,6 +1533,17 @@
       return App.connections.some(function (c) { return c.id === id; });
     });
     if (!ids.length) return;
+    if (App.vaultStatus && App.vaultStatus.vaultLocked && ids.some(function (id) {
+      var c = App.connections.find(function (x) { return x.id === id; });
+      return connectionNeedsVault(c);
+    })) {
+      var unlocked = await ensureVaultUnlocked();
+      if (!unlocked) return;
+      ids = ids.filter(function (id) {
+        return App.connections.some(function (c) { return c.id === id; });
+      });
+      if (!ids.length) return;
+    }
     var names = ids.map(function (id) {
       var c = App.connections.find(function (x) { return x.id === id; });
       return c ? (c.name || c.host) : '';
@@ -1421,7 +1552,7 @@
     var ok = await UI.confirmDialog({
       title: '批量删除连接',
       message: '确定删除选中的 ' + ids.length + ' 个连接？',
-      detail: preview + '\n已保存的密码或私钥口令也会一并从保险库中删除，指向这些连接的密码共用会自动解除；已打开的会话不受影响。',
+      detail: preview + '\n已保存的密码或私钥口令也会一并从保险箱中删除，指向这些连接的密码共用会自动解除；已打开的会话不受影响。',
       confirmText: '删除 ' + ids.length + ' 个连接',
       danger: true
     });
@@ -1522,6 +1653,11 @@
   }
 
   function renderSidebar() {
+    if (groupRenameState) {
+      var activeRename = groupRenameState;
+      if (typeof activeRename.cleanup === 'function') activeRename.cleanup();
+      groupRenameState = null;
+    }
     closeConnMenu();
     var list = App.els['conn-list'];
     if (!list) return;
@@ -1537,7 +1673,7 @@
     list.innerHTML = '';
     if (!App.vaultStatus || App.vaultStatus.locked) {
       list.appendChild(el('div', { className: 'sidebar-empty' }, [
-        el('div', { className: 'sidebar-empty-title', text: '保险库已锁定' }),
+        el('div', { className: 'sidebar-empty-title', text: '保险箱已锁定' }),
         el('div', { className: 'sidebar-empty-text', text: '解锁后才能查看和发起连接。' })
       ]));
       return;
@@ -1557,25 +1693,124 @@
     }
     var groups = {};
     filtered.forEach(function (c) {
-      var g = c.group || '未分组';
+      var g = c.group && c.group !== '未分组' ? c.group : '';
       if (!groups[g]) groups[g] = [];
       groups[g].push(c);
     });
     var names = Object.keys(groups).sort(function (a, b) {
-      if (a === '未分组') return 1;
-      if (b === '未分组') return -1;
+      if (!a) return 1;
+      if (!b) return -1;
       return a.localeCompare(b, 'zh-CN');
     });
     names.forEach(function (g) {
-      list.appendChild(el('div', { className: 'group-label' }, [
-        el('span', { text: g, title: g }),
+      var labelText = g || '未分组';
+      var label = el('div', {
+        className: 'group-label',
+        title: g ? '双击重命名分组' : '双击将未分组连接归入新分组'
+      }, [
+        el('span', { className: 'group-name', text: labelText, title: labelText }),
         el('span', { className: 'group-count', text: String(groups[g].length) })
-      ]));
+      ]);
+      label.addEventListener('dblclick', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        beginGroupRename(g, label, groups[g].length);
+      });
+      list.appendChild(label);
       groups[g].sort(function (a, b) { return (a.name || '').localeCompare(b.name || '', 'zh-CN'); });
       groups[g].forEach(function (c) {
         list.appendChild(buildConnItem(c));
       });
     });
+  }
+
+  var groupRenameState = null;
+
+  function beginGroupRename(group, label, count) {
+    if (groupRenameState) return;
+    var input = el('input', {
+      className: 'input group-rename-input', type: 'text', maxlength: '100',
+      placeholder: group ? '' : '输入分组名称', 'aria-label': '分组名称'
+    });
+    input.value = group;
+    label.classList.add('editing');
+    label.innerHTML = '';
+    label.appendChild(input);
+    label.appendChild(el('span', { className: 'group-count', text: String(count) }));
+    input.focus();
+    if (group) input.select();
+    var state = { input: input, finished: false };
+    groupRenameState = state;
+    function cleanup() {
+      if (state.finished) return;
+      state.finished = true;
+      if (groupRenameState === state) groupRenameState = null;
+      input.removeEventListener('keydown', onKey);
+      input.removeEventListener('blur', onBlur);
+      input.removeEventListener('click', stop);
+      input.removeEventListener('dblclick', stop);
+      input.removeEventListener('mousedown', stop);
+    }
+    state.cleanup = cleanup;
+    function stop(e) { e.stopPropagation(); }
+    function cancel() {
+      if (state.finished) return;
+      cleanup();
+      renderSidebar();
+    }
+    async function commit() {
+      if (state.finished) return;
+      var next = String(input.value || '').trim();
+      cleanup();
+      if (!next || next === group) { renderSidebar(); return; }
+      input.disabled = true;
+      await applyGroupRename(group, next);
+    }
+    function onKey(e) {
+      e.stopPropagation();
+      if (e.key === 'Enter') { e.preventDefault(); commit(); }
+      else if (e.key === 'Escape') { e.preventDefault(); cancel(); }
+    }
+    function onBlur() { commit(); }
+    input.addEventListener('keydown', onKey);
+    input.addEventListener('blur', onBlur);
+    input.addEventListener('click', stop);
+    input.addEventListener('dblclick', stop);
+    input.addEventListener('mousedown', stop);
+  }
+
+  async function applyGroupRename(fromGroup, toGroup) {
+    function groupKey(c) {
+      var g = c.group || '';
+      return g === '未分组' ? '' : g;
+    }
+    var targets = (App.connections || []).filter(function (c) { return groupKey(c) === fromGroup; });
+    if (!targets.length) { renderSidebar(); return; }
+    if (targets.some(function (c) { return c.inVault; }) && App.vaultStatus && App.vaultStatus.vaultLocked) {
+      var unlocked = await ensureVaultUnlocked();
+      if (!unlocked) { renderSidebar(); return; }
+    }
+    var exists = (App.connections || []).some(function (c) { return groupKey(c) === toGroup; });
+    if (exists) {
+      var merge = await UI.confirmDialog({
+        title: '合并分组',
+        message: '分组“' + toGroup + '”已存在，是否将“' + (fromGroup || '未分组') + '”中的 ' + targets.length + ' 个连接合并过去？',
+        confirmText: '合并'
+      });
+      if (!merge) { renderSidebar(); return; }
+    }
+    var res = await call('connections:rename-group', { from: fromGroup, to: toGroup });
+    if (!res.ok && res.error && res.error.code === 'VAULT_LOCKED') {
+      if (await ensureVaultUnlocked()) res = await call('connections:rename-group', { from: fromGroup, to: toGroup });
+    }
+    if (!res.ok) {
+      UI.toast('修改分组失败：' + ((res.error && res.error.message) || '未知错误'), 'error');
+      renderSidebar();
+      return;
+    }
+    await loadConnections();
+    var data = res.data || {};
+    UI.toast('分组已重命名为“' + toGroup + '”' + (data.merged ? '，已合并到现有分组' : ''), 'success');
   }
 
   function buildConnItem(c) {
@@ -1598,7 +1833,8 @@
       el('div', { className: 'conn-main' }, [
         el('div', { className: 'conn-name' }, [
           el('span', { className: 'proto-chip proto-' + proto, text: protocolLabel(c) }),
-          el('span', { className: 'conn-name-text', text: c.name || c.host })
+          el('span', { className: 'conn-name-text', text: c.name || c.host }),
+          connectionNeedsVault(c) ? lockIcon('conn-lock', c.inVault ? '已放入保险箱，打开时需解锁保险箱' : '共用保险箱中的密码，打开时需解锁保险箱') : null
         ]),
         el('div', { className: 'conn-sub mono', text: connTarget(c) })
       ])
@@ -1632,16 +1868,24 @@
   }
 
   async function openExternalTerminal(c) {
+    var ready = await ensureConnectionUnlocked(c);
+    if (!ready) return;
+    c = ready;
     var res = await call('system:open-terminal', { connectionId: c.id });
     if (!res.ok) { UI.toast(res.error.message, 'error'); return; }
     var hint = c.authType === 'password' ? '，密码请在新终端中手动输入' : '';
     UI.toast('已使用 ' + res.data.terminal + ' 打开系统终端' + hint, 'success');
   }
 
-  function openConnectionDialog(existing, onSaved, prefill, onClosed) {
-    if (!App.vaultStatus || App.vaultStatus.locked) { UI.toast('请先解锁保险库', 'info'); return; }
+  async function openConnectionDialog(existing, onSaved, prefill, onClosed) {
+    if (!App.vaultStatus || App.vaultStatus.locked) { UI.toast('请先解锁保险箱', 'info'); return; }
+    if (existing && connectionNeedsVault(existing) && App.vaultStatus.vaultLocked) {
+      var unlocked = await ensureVaultUnlocked();
+      if (!unlocked) return;
+      existing = (App.connections || []).find(function (x) { return x.id === existing.id; }) || existing;
+    }
     var isEdit = !!existing;
-    var src = existing || { name: '', group: '', protocol: 'ssh', domain: '', host: '', port: 22, username: '', authType: 'password', privateKeyPath: '', agent: '', rememberPassword: true, rememberPassphrase: true };
+    var src = existing || { name: '', group: '', protocol: 'ssh', domain: '', host: '', port: 22, username: '', authType: 'password', privateKeyPath: '', agent: '', rememberPassword: true, rememberPassphrase: true, inVault: true };
     if (!existing && prefill && typeof prefill === 'object') {
       src.host = prefill.host || '';
       src.port = prefill.port || 22;
@@ -1653,15 +1897,16 @@
       return 22;
     }
     var fromSshLink = !isEdit && !!prefill;
+    var sshLinkNotice = fromSshLink ? '来自 ssh:// 链接：仅预填主机、端口和用户名，不会自动连接或执行链接中的任何路径与命令。' : '';
     var closedBySave = false;
     var form = el('form', { className: 'form-box', id: 'conn-form', autocomplete: 'off' });
     var saveBtn = null;
     function field(label, input, hint) {
-      var f = el('label', { className: 'field' }, [el('span', { className: 'field-label', text: label }), input]);
-      if (hint) f.appendChild(el('span', { className: 'field-hint', text: hint }));
-      return f;
+      // 字段说明不直接占用界面空间，改为悬停在标题上时显示
+      var labelEl = el('span', { className: 'field-label', text: label, title: hint || undefined });
+      return el('label', { className: 'field' }, [labelEl, input]);
     }
-    var errBox = el('div', { className: 'form-error' });
+    var errBox = el('div', { className: 'form-error conn-form-error' });
     var groupInput = el('input', { className: 'input', type: 'text', value: src.group || '', placeholder: '例如 生产 / 测试（可选）' });
     var nameInput = el('input', { className: 'input', type: 'text', value: src.name || '', placeholder: '例如 生产服务器（可选）' });
     var initialProtocol = connProtocol(src);
@@ -1673,9 +1918,15 @@
     var protocolSelect = el('select', { className: 'input' }, protocolOptions);
     protocolSelect.value = initialProtocol;
     var protocolField = field('连接类型', protocolSelect);
-    var protocolHint = el('div', { className: 'field-hint protocol-hint' });
+    var protocolLabelEl = protocolField.querySelector('.field-label');
     form.appendChild(el('div', { className: 'form-grid two protocol-row' }, [protocolField]));
-    form.appendChild(protocolHint);
+
+    var inVaultCheck = el('input', { type: 'checkbox' });
+    inVaultCheck.checked = isEdit ? !!src.inVault : true;
+    var inVaultLabel = el('label', { className: 'checkline' }, [
+      inVaultCheck,
+      el('span', { text: '放入保险箱' })
+    ]);
 
     var hostInput = el('input', { className: 'input mono', type: 'text', value: src.host || '', placeholder: 'IP/域名/范围，如 192.168.1.1-30', required: 'required', 'data-autofocus': '' });
     var portInput = el('input', { className: 'input mono', type: 'number', min: '1', max: '65535', value: String(src.port || defaultPortFor(initialProtocol)) });
@@ -1684,22 +1935,36 @@
     var userLabelEl = userField.querySelector('.field-label');
 
     // 第一行主机地址/用户名/端口，第二行认证方式/密码，第三行分组/名称；保持列宽对齐
+    var hostField = field('主机地址 *', hostInput);
+    var hostLabelEl = hostField.querySelector('.field-label');
     form.appendChild(el('div', { className: 'form-grid host-grid' }, [
-      field('主机地址 *', hostInput),
+      hostField,
       userField,
       field('端口', portInput)
     ]));
-    var hostHint = el('div', { className: 'field-hint host-range-hint' });
+    // 下方仅在范围写法错误时显示提示，其余说明放在字段标题的 title 中
+    var hostHint = el('div', { className: 'field-hint host-range-hint hidden' });
     form.appendChild(hostHint);
-    if (fromSshLink) {
-      form.appendChild(el('div', { className: 'field-hint', text: '来自 ssh:// 链接：仅预填主机、端口和用户名，不会自动连接或执行链接中的任何路径与命令。' }));
-    }
 
     // 认证方式与密码区
+    function shareRefOf(x) {
+      var ref = String((x && x.username) || '') + '@' + String((x && x.host) || '');
+      return /^[^@\s]+@[^@\s]+$/.test(ref) ? ref : '';
+    }
+    var otherShareRefCounts = {};
+    (App.connections || []).forEach(function (x) {
+      if (isEdit && x.id === src.id) return;
+      var ref = shareRefOf(x);
+      if (ref) otherShareRefCounts[ref] = (otherShareRefCounts[ref] || 0) + 1;
+    });
+    var srcShareRef = shareRefOf(src);
     var passwordCandidates = (App.connections || []).filter(function (x) {
       if (x.id === src.id) return false;
       if (connProtocol(x) !== 'ssh') return false;
       if ((x.authType || 'password') !== 'password') return false;
+      var ref = shareRefOf(x);
+      var comparable = !!ref && ref !== srcShareRef && otherShareRefCounts[ref] === 1;
+      if (!comparable && !(isEdit && x.id === src.passwordFrom)) return false;
       return !!x.hasPassword || (isEdit && x.id === src.passwordFrom);
     });
     var linkedSource = isEdit && src.passwordFrom ? (App.connections || []).find(function (x) { return x.id === src.passwordFrom; }) : null;
@@ -1712,8 +1977,9 @@
     ]);
     authSelect.value = isEdit && src.authType === 'password' && linkedSource ? 'share' : (src.authType || 'password');
 
-    var pwdInput = el('input', { className: 'input', type: 'password', placeholder: isEdit && src.hasPassword ? '已保存密码，留空则保持不变' : '输入密码', autocomplete: 'new-password' });
+    var pwdInput = el('input', { className: 'input', type: 'password', placeholder: isEdit && src.hasPassword ? '已保存密码，留空则保持不变' : '输入密码（留空则不保存）', autocomplete: 'new-password' });
     var pwdField = field('密码', pwdInput);
+    var pwdLabelEl = pwdField.querySelector('.field-label');
     var shareSelect = el('select', { className: 'input' }, passwordCandidates.map(function (x) {
       var baseLabel = x.name || x.host;
       var target = x.username + '@' + x.host;
@@ -1723,12 +1989,8 @@
       });
     }));
     if (src.passwordFrom && passwordCandidates.some(function (x) { return x.id === src.passwordFrom; })) shareSelect.value = src.passwordFrom;
-    var shareHintEl = el('span', { className: 'field-hint', text: '' });
-    var shareField = el('label', { className: 'field' }, [
-      el('span', { className: 'field-label', text: '来源主机' }),
-      shareSelect,
-      shareHintEl
-    ]);
+    var shareField = field('来源主机', shareSelect);
+    var shareLabelEl = shareField.querySelector('.field-label');
     var authField = field('认证方式', authSelect);
     var domainInput = el('input', { className: 'input mono', type: 'text', value: src.domain || '', placeholder: '可选，例如 CONTOSO' });
     var domainField = field('域（可选）', domainInput);
@@ -1739,16 +2001,12 @@
       domainField
     ]);
     form.appendChild(authRow);
-    var rememberPwd = el('input', { type: 'checkbox' });
-    rememberPwd.checked = src.rememberPassword !== false;
     var clearPwd = el('input', { type: 'checkbox' });
-    var pwdHint = el('div', { className: 'field-hint', text: '不勾选“保存”时，每次连接都会弹窗询问密码，密码只用于本次连接。' });
     var pwdSection = el('div', { className: 'auth-section' });
-    pwdSection.appendChild(el('div', { className: 'check-row' }, [
-      el('label', { className: 'checkline' }, [rememberPwd, ' 加密保存密码到保险库']),
+    var pwdChecks = el('div', { className: 'check-row' }, [
       isEdit && src.hasPassword && !src.passwordFrom ? el('label', { className: 'checkline' }, [clearPwd, ' 清除已保存的密码']) : null
-    ]));
-    pwdSection.appendChild(pwdHint);
+    ]);
+    pwdSection.appendChild(pwdChecks);
     form.appendChild(pwdSection);
 
     // 私钥区
@@ -1760,25 +2018,26 @@
     });
     var keyRow = el('div', { className: 'input-with-btn' }, [keyInput, pickBtn]);
     var passInput = el('input', { className: 'input', type: 'password', placeholder: isEdit && src.hasPassphrase ? '已保存口令，留空则保持不变' : '私钥口令（未加密可留空）', autocomplete: 'new-password' });
-    var rememberPass = el('input', { type: 'checkbox' });
-    rememberPass.checked = src.rememberPassphrase !== false;
     var clearPass = el('input', { type: 'checkbox' });
     var keySection = el('div', { className: 'auth-section' });
     keySection.appendChild(field('私钥文件', keyRow, '支持 OpenSSH 格式的 RSA / ECDSA / Ed25519 私钥；文件本身不会被复制。'));
-    keySection.appendChild(field('私钥口令', passInput));
-    keySection.appendChild(el('div', { className: 'check-row' }, [
-      el('label', { className: 'checkline' }, [rememberPass, ' 加密保存私钥口令到保险库']),
+    var passField = field('私钥口令', passInput);
+    var passLabelEl = passField.querySelector('.field-label');
+    keySection.appendChild(passField);
+    var keyChecks = el('div', { className: 'check-row' }, [
       isEdit && src.hasPassphrase ? el('label', { className: 'checkline' }, [clearPass, ' 清除已保存的口令']) : null
-    ]));
-    keySection.appendChild(el('div', { className: 'field-hint', text: '不保存口令时，每次连接会在需要时弹窗询问。' }));
+    ]);
+    keySection.appendChild(keyChecks);
 
     // Agent 区
     var agentInput = el('input', { className: 'input mono', type: 'text', value: src.agent || '', placeholder: App.appInfo && App.appInfo.agentPath ? App.appInfo.agentPath : '默认 agent（未检测到 SSH_AUTH_SOCK）' });
-    var agentSection = el('div', { className: 'auth-section' });
-    agentSection.appendChild(field('Agent 路径（可选）', agentInput, App.appInfo && App.appInfo.agentPath
+    var agentHint = (App.appInfo && App.appInfo.agentPath
       ? '留空使用默认 agent：' + App.appInfo.agentPath
-      : '未检测到默认 agent，请确认 ssh-agent 已运行（设置 SSH_AUTH_SOCK）或手动填写路径。'));
-    agentSection.appendChild(el('div', { className: 'field-hint', text: '使用 ssh-agent 中已加载的密钥认证，不需要在软件内保存密码或私钥口令。' }));
+      : '未检测到默认 agent，请确认 ssh-agent 已运行（设置 SSH_AUTH_SOCK）或手动填写路径。') + ' 使用 ssh-agent 中已加载的密钥认证，不需要在软件内保存密码或私钥口令。';
+    var agentSection = el('div', { className: 'auth-section' });
+    agentSection.appendChild(field('Agent 路径（可选）', agentInput, agentHint));
+    var agentChecks = el('div', { className: 'check-row' });
+    agentSection.appendChild(agentChecks);
 
     form.appendChild(keySection);
     form.appendChild(agentSection);
@@ -1787,6 +2046,22 @@
       field('名称', nameInput)
     ]));
     form.appendChild(errBox);
+
+    function updateVaultChoiceUI() {
+      var inVault = inVaultCheck.checked;
+      var st = App.vaultStatus || {};
+      var text;
+      if (inVault) {
+        if (!st.hasMaster) text = '当前未设置主密码，保险箱使用系统自动解锁；设置主密码后，打开保险箱连接才需要输入主密码。';
+        else if (st.vaultLocked) text = '保险箱当前已锁定，保存时需要输入主密码解锁。';
+        else text = '保险箱中的连接与凭据使用主密码保护，打开时需先输入主密码解锁（12 小时后自动锁定）。';
+      } else {
+        text = '普通连接使用系统自动解锁加密保存凭据；勾选后放入保险箱，打开时需输入主密码解密（12 小时后自动锁定）。';
+      }
+      inVaultLabel.title = text;
+      inVaultCheck.title = text;
+    }
+    inVaultCheck.addEventListener('change', updateVaultChoiceUI);
 
     function updateAuthSections() {
       var proto = protocolSelect.value;
@@ -1802,35 +2077,52 @@
       shareField.classList.toggle('hidden', !isShare);
       domainField.classList.toggle('hidden', !isRdp);
       authRow.classList.toggle('single-col', (!isSsh) ? (isVnc || isWinRdp) : (t === 'key' || t === 'agent'));
-      pwdSection.classList.toggle('hidden', !isPassword || isWinRdp);
+      pwdSection.classList.toggle('hidden', !(isPassword || isShare));
       keySection.classList.toggle('hidden', !isSsh || t !== 'key');
       agentSection.classList.toggle('hidden', !isSsh || t !== 'agent');
+      // “放入保险箱”复选框放在原“加密保存密码”位置，并随认证方式切换所在区域
+      if (isPassword || isShare) pwdChecks.insertBefore(inVaultLabel, pwdChecks.firstChild);
+      else if (isSsh && t === 'key') keyChecks.insertBefore(inVaultLabel, keyChecks.firstChild);
+      else if (isSsh && t === 'agent') agentChecks.appendChild(inVaultLabel);
       userInput.required = !isVnc;
       userInput.placeholder = isVnc ? '可选（VNC 通常只使用密码）' : (isRdp ? '远程桌面用户名' : '例如 root');
       userLabelEl.textContent = isVnc ? '用户名（可选）' : '用户名 *';
+      var pwdTitle = '';
       if (isSsh) {
         if (isPassword) {
-          if (isEdit && src.passwordFrom) pwdInput.placeholder = '输入新密码以解除共用（留空则不保存）';
-          else if (isEdit && src.hasPassword) pwdInput.placeholder = '已保存密码，留空则保持不变';
-          else pwdInput.placeholder = '输入密码';
-          pwdHint.textContent = (isEdit && src.passwordFrom)
-            ? '已解除与其他主机的密码共用；如需单独保存密码，请在“密码”中输入新密码。'
-            : '不勾选“保存”时，每次连接都会弹窗询问密码，密码只用于本次连接。';
+          if (isEdit && src.passwordFrom) {
+            pwdInput.placeholder = '输入新密码以解除共用（留空则不保存）';
+            pwdTitle = '已解除与其他主机的密码共用；输入新密码可单独加密保存，留空则不保存。';
+          } else if (isEdit && src.hasPassword) {
+            pwdInput.placeholder = '已保存密码，留空则保持不变';
+            pwdTitle = '已保存密码，留空则保持不变；输入新密码可更新；勾选“清除已保存的密码”可移除。';
+          } else {
+            pwdInput.placeholder = '输入密码（留空则不保存）';
+            pwdTitle = '输入密码后自动加密保存；留空则不保存密码，连接时再询问。';
+          }
         }
         if (isShare) {
-          shareHintEl.textContent = (isEdit && linkedSource)
+          var shareTarget = (App.connections || []).find(function (x) { return x.id === shareSelect.value; });
+          var shareName = shareTarget ? (shareTarget.name || shareTarget.host) : '';
+          shareLabelEl.title = (isEdit && linkedSource)
             ? '共用「' + linkedName + '」密码，来源修改后自动同步；不单独保存本连接密码。'
-            : '共用所选主机密码，来源修改后自动同步；不单独保存本连接密码。';
+            : (shareName
+              ? '共用「' + shareName + '」密码，来源修改后自动同步；不单独保存本连接密码。'
+              : '共用所选主机密码，来源修改后自动同步；不单独保存本连接密码。');
         }
       } else if (isWinRdp) {
-        pwdHint.textContent = '';
+        pwdTitle = 'Windows 远程桌面的登录密码由系统 mstsc.exe 提示输入，不会在本应用中保存。';
       } else {
         if (isEdit && src.hasPassword) pwdInput.placeholder = '已保存密码，留空则保持不变';
         else pwdInput.placeholder = isVnc ? '输入 VNC 密码（如服务器无需密码可留空）' : '输入远程桌面密码';
-        pwdHint.textContent = isVnc
-          ? '不勾选“保存”时，每次连接会在 VNC 服务器要求认证时询问密码，密码只用于本次连接。'
-          : '不勾选“保存”时，每次打开远程桌面会询问密码，密码只用于本次连接。';
+        pwdTitle = isVnc
+          ? '输入密码后自动加密保存；留空则不保存密码，VNC 服务器要求认证时再询问。'
+          : '输入密码后自动加密保存；留空则不保存密码，打开远程桌面时再询问。';
       }
+      pwdLabelEl.title = pwdTitle;
+      passLabelEl.title = isEdit && src.hasPassphrase
+        ? '已保存口令，留空则保持不变；输入新口令可更新；勾选“清除已保存的口令”可移除。'
+        : '输入口令后自动加密保存；留空则不保存口令，每次连接在需要时询问。';
     }
     function updateProtocolSections(prevProtocol) {
       var proto = protocolSelect.value;
@@ -1838,18 +2130,21 @@
         var curPort = parseInt(portInput.value, 10);
         if (!portInput.value || curPort === defaultPortFor(prevProtocol)) portInput.value = String(defaultPortFor(proto));
       }
-      protocolHint.textContent = proto === 'vnc'
-        ? 'VNC 远程画面，默认端口 5900，支持密码加密保存到保险库。'
+      var protocolHintText = proto === 'vnc'
+        ? 'VNC 远程画面，默认端口 5900，支持密码加密保存或放入保险箱。'
         : (proto === 'rdp'
           ? (isWindowsPlatform()
             ? 'Windows 远程桌面，默认端口 3389；将调用系统自带 mstsc.exe 打开独立窗口，登录密码由系统远程桌面提示输入。'
             : 'Windows 远程桌面，默认端口 3389；Linux 版本内置远程桌面（无需安装 xfreerdp）。')
           : 'SSH 终端与文件传输，默认端口 22，支持密码、密钥与 ssh-agent 认证。');
+      protocolLabelEl.title = protocolHintText;
+      protocolSelect.title = protocolHintText;
       updateAuthSections();
       applyHostPreview();
       if (proto === 'ssh') refreshHostPreview();
     }
     authSelect.addEventListener('change', updateAuthSections);
+    shareSelect.addEventListener('change', updateAuthSections);
     protocolSelect.addEventListener('change', function () {
       var prev = protocolSelect.dataset.prev || initialProtocol;
       protocolSelect.dataset.prev = protocolSelect.value;
@@ -1863,34 +2158,40 @@
     var previewSeq = 0;
     function applyHostPreview() {
       var proto = protocolSelect.value;
+      var title = '';
+      var errorText = '';
       if (proto !== 'ssh') {
-        hostHint.classList.remove('error');
-        hostHint.textContent = proto === 'vnc'
+        title = proto === 'vnc'
           ? 'VNC 连接默认端口 5900，仅支持单个主机地址。'
           : '远程桌面连接默认端口 3389，仅支持单个主机地址。';
         if (saveBtn) saveBtn.textContent = isEdit ? '保存修改' : '保存连接';
-        return;
-      }
-      var isRangeError = !!hostPreview.error;
-      hostHint.classList.toggle('error', isRangeError);
-      if (isRangeError) {
-        hostHint.textContent = '主机地址范围错误：' + hostPreview.error;
-      } else if (hostPreview.count > 1) {
-        if (isEdit) {
-          hostHint.classList.add('error');
-          hostHint.textContent = '编辑已有连接时主机地址不支持范围格式，请使用“新建连接”批量创建。';
-        } else {
-          hostHint.textContent = '将创建 ' + hostPreview.count + ' 个连接：' + hostPreview.hosts[0] + ' … ' + hostPreview.hosts[hostPreview.count - 1];
-        }
       } else {
-        hostHint.textContent = isEdit
-          ? '编辑已有连接时仅保存单个地址；如需使用 192.168.1.1-30 等范围批量创建，请点击“新建连接”。'
-          : HOST_HINT_DEFAULT;
+        var isRangeError = !!hostPreview.error;
+        if (isRangeError) {
+          errorText = '主机地址范围错误：' + hostPreview.error;
+          title = HOST_HINT_DEFAULT;
+        } else if (hostPreview.count > 1) {
+          if (isEdit) {
+            errorText = '编辑已有连接时主机地址不支持范围格式，请使用“新建连接”批量创建。';
+            title = errorText;
+          } else {
+            title = '将创建 ' + hostPreview.count + ' 个连接：' + hostPreview.hosts[0] + ' … ' + hostPreview.hosts[hostPreview.count - 1];
+          }
+        } else {
+          title = isEdit
+            ? '编辑已有连接时仅保存单个地址；如需使用 192.168.1.1-30 等范围批量创建，请点击“新建连接”。'
+            : HOST_HINT_DEFAULT;
+        }
+        if (saveBtn) {
+          if (!isEdit && hostPreview.count > 1 && !isRangeError) saveBtn.textContent = '创建 ' + hostPreview.count + ' 个连接';
+          else saveBtn.textContent = isEdit ? '保存修改' : '保存连接';
+        }
       }
-      if (saveBtn) {
-        if (!isEdit && hostPreview.count > 1 && !isRangeError) saveBtn.textContent = '创建 ' + hostPreview.count + ' 个连接';
-        else saveBtn.textContent = isEdit ? '保存修改' : '保存连接';
-      }
+      if (fromSshLink) title += ' ' + sshLinkNotice;
+      hostLabelEl.title = title;
+      hostHint.textContent = errorText;
+      hostHint.classList.toggle('error', !!errorText);
+      hostHint.classList.toggle('hidden', !errorText);
     }
     var refreshHostPreview = debounce(async function () {
       if (protocolSelect.value !== 'ssh') { hostPreview = { count: 0, hosts: [], error: '' }; applyHostPreview(); return; }
@@ -1923,7 +2224,9 @@
         host: hostInput.value.trim(), port: parseInt(portInput.value, 10),
         username: userInput.value.trim(), authType: effectiveAuth,
         privateKeyPath: keyInput.value.trim(), agent: agentInput.value.trim(),
-        rememberPassword: rememberPwd.checked, rememberPassphrase: rememberPass.checked
+        // 凭据默认加密保存；不填写密码/口令即不保存，连接时再询问
+        rememberPassword: true, rememberPassphrase: true,
+        inVault: inVaultCheck.checked
       };
       if (!profile.host) { errBox.textContent = '请输入主机地址'; hostInput.focus(); return; }
       if (!profile.username && protocol !== 'vnc') { errBox.textContent = '请输入用户名'; userInput.focus(); return; }
@@ -1945,6 +2248,10 @@
         else if (passInput.value !== '') secretUpdate.passphrase = passInput.value;
       }
       saveBtn.disabled = true;
+      if (profile.inVault && App.vaultStatus && App.vaultStatus.vaultLocked) {
+        var unlocked = await ensureVaultUnlocked();
+        if (!unlocked) { saveBtn.disabled = false; return; }
+      }
       var res = await call('connections:save', { profile: profile, secretUpdate: secretUpdate });
       saveBtn.disabled = false;
       if (!res.ok) { errBox.textContent = res.error.message || '保存失败'; return; }
@@ -1954,7 +2261,7 @@
       if (!isEdit && createdData.created > 1 && Array.isArray(createdData.hosts) && createdData.hosts.length) {
         UI.toast('已创建 ' + createdData.created + ' 个连接（' + createdData.hosts[0] + ' … ' + createdData.hosts[createdData.hosts.length - 1] + '）', 'success');
       } else {
-        UI.toast(isEdit ? '连接已更新' : '连接已保存', 'success');
+        UI.toast(isEdit ? '连接已更新' : (profile.inVault ? '连接已保存到保险箱' : '连接已保存'), 'success');
       }
       await loadConnections();
       if (typeof onSaved === 'function') onSaved(res.data);
@@ -1971,7 +2278,7 @@
       delBtn.addEventListener('click', async function () {
         var ok = await UI.confirmDialog({
           title: '删除连接', message: '删除“' + (src.name || src.host) + '”？',
-          detail: '已保存的密码或私钥口令也会一并从保险库中删除。已打开的会话不受影响。',
+          detail: '已保存的密码或私钥口令也会一并从保险箱中删除。已打开的会话不受影响。',
           confirmText: '删除', danger: true
         });
         if (!ok) return;
@@ -1984,13 +2291,14 @@
     }
     var modal = UI.showModal({
       title: isEdit ? '编辑连接' : '新建连接', content: form, className: 'modal-wide',
-      footer: [delBtn, el('span', { className: 'grow' }), cancelBtn, saveBtn],
+      footer: [delBtn, cancelBtn, saveBtn],
       onClose: function () {
         if (closedBySave) return;
         if (typeof onClosed === 'function') onClosed();
       }
     });
     if (!isEdit) delBtn.style.display = 'none';
+    updateVaultChoiceUI();
     updateProtocolSections(initialProtocol);
   }
 
@@ -2108,12 +2416,12 @@
     }
   }
 
-  function openConnection(c) {
+  async function openConnection(c) {
     if (!c) return;
     var proto = connProtocol(c);
-    if (proto === 'vnc') App.openVncConnection(c);
-    else if (proto === 'rdp') App.openRdpConnection(c);
-    else openTerminal(c);
+    if (proto === 'vnc') await App.openVncConnection(c);
+    else if (proto === 'rdp') await App.openRdpConnection(c);
+    else await openTerminal(c);
   }
 
   App.openConnection = openConnection;
@@ -2124,13 +2432,16 @@
     openConnection(c);
   };
 
-  function openTerminal(c) {
-    if (!App.vaultStatus || App.vaultStatus.locked) { UI.toast('请先解锁保险库', 'info'); return; }
-    App.terminalTabs.open(c);
+  async function openTerminal(c) {
+    var ready = await ensureConnectionUnlocked(c);
+    if (!ready) return;
+    App.terminalTabs.open(ready);
   }
 
   App.openVncConnection = async function (c) {
-    if (!App.vaultStatus || App.vaultStatus.locked) { UI.toast('请先解锁保险库', 'info'); return; }
+    var ready = await ensureConnectionUnlocked(c);
+    if (!ready) return;
+    c = ready;
     if (!c || connProtocol(c) !== 'vnc') { UI.toast('该连接不是 VNC 连接', 'error'); return; }
     var secret = null;
     if (!c.hasPassword) {
@@ -2152,7 +2463,9 @@
   };
 
   App.openRdpConnection = async function (c, secret) {
-    if (!App.vaultStatus || App.vaultStatus.locked) { UI.toast('请先解锁保险库', 'info'); return; }
+    var ready = await ensureConnectionUnlocked(c);
+    if (!ready) return;
+    c = ready;
     if (!c || connProtocol(c) !== 'rdp') { UI.toast('该连接不是远程桌面连接', 'error'); return; }
     if (!supportsRdp()) {
       UI.toast('当前系统暂不支持内置远程桌面（Linux 内置，Windows 调用系统 mstsc）', 'info', 3600);
@@ -2226,8 +2539,10 @@
     UI.toast(err.message || '打开远程桌面失败', 'error');
   };
 
-  App.openSftpTab = function (c, sessionId, remotePath) {
-    if (!App.vaultStatus || App.vaultStatus.locked) { UI.toast('请先解锁保险库', 'info'); return; }
+  App.openSftpTab = async function (c, sessionId, remotePath) {
+    var ready = await ensureConnectionUnlocked(c);
+    if (!ready) return;
+    c = ready;
     var owner = sessionId ? App.terminalTabs.findBySession(sessionId) : null;
     if (owner) {
       App.terminalTabs.openEmbeddedTransfer(owner, remotePath || '');
@@ -2256,6 +2571,10 @@
 
   App.handleConnectFailure = async function (err, connection) {
     if (!err) return null;
+    if (err.code === 'VAULT_LOCKED') {
+      var unlocked = await ensureVaultUnlocked();
+      return unlocked ? { retry: true } : null;
+    }
     if (err.code === 'HOST_KEY_UNKNOWN' || err.code === 'HOST_KEY_CHANGED' || err.code === 'HOST_KEY_REVOKED') {
       var ok = await UI.hostKeyDialog(err);
       if (!ok) return null;
@@ -2300,14 +2619,16 @@
     if (!body) return;
     body.innerHTML = '';
     var locked = !App.vaultStatus || App.vaultStatus.locked;
+    var vaultLocked = !locked && !!App.vaultStatus.vaultLocked && !!App.vaultStatus.hasMaster;
+    var summaryState = locked ? '已锁定' : (vaultLocked ? '保险箱已锁定' : '已解锁');
     var hero = el('section', { className: 'welcome-hero' }, [
       el('div', { className: 'hero-copy' }, [
         el('div', { className: 'eyebrow', text: 'SSH · SFTP · VNC · REMOTE DESKTOP' }),
         el('h1', { text: '连接远程服务器，像在本地一样顺手。' }),
-        el('p', { className: 'hero-sub', text: 'HTerm 把 SSH 终端、远端 SFTP 文件传输、VNC 与远程桌面放在同一个应用里。连接配置与密码在主进程的加密保险库中保存，启动时解密，已保存的明文不会返回界面。' }),
+        el('p', { className: 'hero-sub', text: 'HTerm 把 SSH 终端、远端 SFTP 文件传输、VNC 与远程桌面放在同一个应用里。连接与密码由主进程加密保存，放入保险箱的连接仅在打开时要求输入主密码解密，已保存的明文不会返回界面。' }),
         el('div', { className: 'hero-actions' }, [
           el('button', { className: 'btn btn-primary', type: 'button', text: '+ 新建连接', disabled: locked, onclick: function () { openConnectionDialog(null); } }),
-          el('button', { className: 'btn', type: 'button', text: '保险库与安全设置', disabled: locked, onclick: openSecurityModal })
+          el('button', { className: 'btn', type: 'button', text: '保险箱与安全设置', disabled: locked, onclick: openSecurityModal })
         ])
       ]),
       el('div', { className: 'hero-art' }, [
@@ -2345,12 +2666,12 @@
         buildRecentList(locked)
       ]),
       el('div', { className: 'panel welcome-panel' }, [
-        el('div', { className: 'panel-head' }, [el('h3', { text: '保险库状态' })]),
+        el('div', { className: 'panel-head' }, [el('h3', { text: '保险箱状态' })]),
         el('div', { className: 'vault-summary' }, [
           el('div', { className: 'vault-mode-row' }, [
             el('span', { className: 'status-dot ' + (locked ? 'status-closed' : 'status-connected') }),
-            el('strong', { text: locked ? '已锁定' : '已解锁' }),
-            el('span', { className: 'mini-chip' + (locked ? '' : (isSecureLevel(App.vaultStatus) ? ' saved' : ' warn')), text: locked ? '需要解锁' : securityLevelLabel(App.vaultStatus || {}) })
+            el('strong', { text: summaryState }),
+            el('span', { className: 'mini-chip' + (locked ? '' : (isSecureLevel(App.vaultStatus) && !vaultLocked ? ' saved' : ' warn')), text: locked ? '需要解锁' : (vaultLocked ? '安全模式 · 待解锁' : securityLevelLabel(App.vaultStatus || {})) })
           ]),
           el('p', { className: 'muted', text: modeDetail(App.vaultStatus || {}) }),
           el('p', { className: 'muted small', text: '主机密钥校验使用 ~/.ssh/known_hosts；首次连接会显示 SHA-256 指纹供你确认。' }),
@@ -2373,7 +2694,7 @@
   }
 
   function buildRecentList(locked) {
-    if (locked) return el('div', { className: 'panel-empty', text: '解锁保险库后显示已保存的连接。' });
+    if (locked) return el('div', { className: 'panel-empty', text: '解锁保险箱后显示已保存的连接。' });
     if (!App.connections.length) {
       return el('div', { className: 'panel-empty' }, [
         el('span', { text: '还没有保存的连接。点击“新建连接”开始。' })
@@ -2399,9 +2720,10 @@
         el('div', { className: 'recent-main' }, [
           el('div', { className: 'recent-name' }, [
             el('span', { className: 'proto-chip proto-' + proto, text: protocolLabel(c) }),
-            el('span', { text: c.name || c.host })
+            el('span', { text: c.name || c.host }),
+            connectionNeedsVault(c) ? lockIcon('conn-lock', c.inVault ? '已放入保险箱，打开时需解锁保险箱' : '共用保险箱中的密码，打开时需解锁保险箱') : null
           ]),
-          el('div', { className: 'recent-sub mono', text: connTarget(c) + ' · ' + authLabel(c) })
+          el('div', { className: 'recent-sub mono', text: connTarget(c) + ' · ' + authLabel(c) + (connectionNeedsVault(c) ? ' · 保险箱' : '') })
         ]),
         el('div', { className: 'recent-actions' }, actions)
       ]));
@@ -2629,7 +2951,6 @@
     }
     var footer = [
       el('button', { className: 'btn btn-ghost-danger', type: 'button', text: '取消任务', onclick: function () { resolve('cancel'); } }),
-      el('span', { className: 'grow' }),
       el('button', { className: 'btn', type: 'button', text: '跳过', onclick: function () { resolve('skip'); } }),
       el('button', { className: 'btn', type: 'button', text: '自动重命名', onclick: function () { resolve('rename'); } }),
       el('button', { className: 'btn btn-primary', type: 'button', text: '覆盖', onclick: function () { resolve('overwrite'); } })

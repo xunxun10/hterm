@@ -4,7 +4,6 @@ const net = require('net');
 const tls = require('tls');
 const http = require('http');
 const crypto = require('crypto');
-const { WebSocketServer } = require('ws');
 const { AppError } = require('../util/errors');
 const MyLog = require('../util/my_log');
 const { normalizeFingerprint } = require('./rdp_trust');
@@ -521,6 +520,8 @@ class RdpProxyServer {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Not Found');
     });
+    // 按需加载 ws，避免启动阶段加载
+    var WebSocketServer = require('ws').WebSocketServer;
     this.wss = new WebSocketServer({ noServer: true });
     this.server.on('upgrade', function (req, socket, head) {
       var pathname = '';

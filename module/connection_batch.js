@@ -5,20 +5,12 @@
  * - 每行一个连接，列之间用 `|` 或 Tab 分隔，支持双引号转义（""）
  * - 首行可保留中文表头，也可以删除表头按默认列顺序填写
  * - 以 # 开头的行为注释
- * - 「密码同」可以填写另一个连接的 id、名称、用户名@主机 或 主机，实现多个主机共用密码
+ * - 「密码同」只接受 用户名@主机，实现多个主机共用密码
  */
 
-const COLUMNS = ['id', 'name', 'group', 'host', 'port', 'username', 'authType', 'privateKeyPath', 'agent', 'password', 'passwordFrom'];
+const COLUMNS = ['id', 'name', 'group', 'host', 'port', 'username', 'authType', 'privateKeyPath', 'agent', 'password', 'passwordFrom', 'inVault'];
 
-const HEADER_LINES = [
-  '# HTerm 连接批量设置：每行一个连接，列之间用 | 或 Tab 分隔，双引号包裹含分隔符的内容',
-  '# 列顺序：id | 名称 | 分组 | 主机 | 端口 | 用户名 | 认证方式 | 私钥路径 | Agent路径 | 密码 | 密码同',
-  '# 认证方式：password / key / agent；密码留空表示不修改（新连接则不保存），填 - 表示清除已保存密码',
-  '# 密码同：填写另一个连接的 id、名称、用户名@主机 或 主机，多个主机共用该连接的密码（修改来源密码后自动同步）',
-  '# id 由程序维护，留空表示新建；删除行不会删除已有连接，除非勾选“删除文本中移除的已有连接”'
-];
-
-const HEADER_ROW = ['id', '名称', '分组', '主机', '端口', '用户名', '认证方式', '私钥路径', 'Agent路径', '密码', '密码同'];
+const HEADER_ROW = ['id', '名称', '分组', '主机', '端口', '用户名', '认证方式', '私钥路径', 'Agent路径', '密码', '密码同', '保险箱'];
 
 const ALIASES = {
   'id': 'id', '编号': 'id',
@@ -31,7 +23,8 @@ const ALIASES = {
   'privatekeypath': 'privateKeyPath', 'key': 'privateKeyPath', '私钥': 'privateKeyPath', '私钥路径': 'privateKeyPath', '私钥文件': 'privateKeyPath',
   'agent': 'agent', 'agent路径': 'agent', 'agentpath': 'agent',
   'password': 'password', '密码': 'password',
-  'passwordfrom': 'passwordFrom', '密码同': 'passwordFrom', '共用密码': 'passwordFrom', 'passwordshare': 'passwordFrom', 'share': 'passwordFrom'
+  'passwordfrom': 'passwordFrom', '密码同': 'passwordFrom', '共用密码': 'passwordFrom', 'passwordshare': 'passwordFrom', 'share': 'passwordFrom',
+  'invault': 'inVault', 'vault': 'inVault', '保险箱': 'inVault', '放入保险箱': 'inVault', '保险箱标识': 'inVault'
 };
 
 const AUTH_MAP = {
@@ -45,6 +38,24 @@ function aliasOf(label) {
   if (!key) return '';
   var lower = key.toLowerCase();
   return ALIASES[key] || ALIASES[lower] || '';
+}
+
+function parseVaultFlag(raw) {
+  var s = String(raw === undefined || raw === null ? '' : raw).trim().toUpperCase();
+  if (!s) return undefined;
+  if (s === 'Y') return true;
+  if (s === 'N') return false;
+  return null;
+}
+
+function isShareRef(value) {
+  return /^[^@\s]+@[^@\s]+$/.test(String(value || ''));
+}
+
+function shareRefFor(connection) {
+  if (!connection) return '';
+  var ref = String(connection.username || '') + '@' + String(connection.host || '');
+  return isShareRef(ref) ? ref : '';
 }
 
 function parseDelimited(line, sep) {
@@ -110,24 +121,15 @@ function escapeField(value, sep) {
 
 function serialize(connections) {
   var list = Array.isArray(connections) ? connections : [];
-  var nameCount = {};
-  list.forEach(function (c) {
-    var n = String(c.name || '').trim();
-    if (n) nameCount[n] = (nameCount[n] || 0) + 1;
-  });
   var byId = {};
   list.forEach(function (c) { byId[c.id] = c; });
-  var lines = HEADER_LINES.concat([HEADER_ROW.join(' | ')]);
+  var lines = [HEADER_ROW.join(' | ')];
   list.forEach(function (c) {
     var shareRef = '';
     if (c.passwordFrom) {
       var src = byId[c.passwordFrom];
-      if (src) {
-        var srcName = String(src.name || '').trim();
-        shareRef = (srcName && nameCount[srcName] === 1) ? srcName : src.id;
-      } else {
-        shareRef = c.passwordFrom;
-      }
+      if (src) shareRef = shareRefFor(src);
+      else shareRef = c.passwordFrom;
     }
     var row = [
       c.id || '',
@@ -140,7 +142,8 @@ function serialize(connections) {
       c.privateKeyPath || '',
       c.agent || '',
       '',
-      shareRef
+      shareRef,
+      c.inVault ? 'Y' : 'N'
     ];
     lines.push(row.map(function (v) { return escapeField(v, '|'); }).join(' | '));
   });
@@ -228,6 +231,9 @@ function parse(text, existingConnections, opts) {
     var agent = hasCol('agent') ? (row.agent || '') : ((base && base.agent) || '');
     var passwordRaw = hasCol('password') && row.password !== undefined ? row.password : '';
     var passwordFromRef = hasCol('passwordFrom') ? (row.passwordFrom || '') : '';
+    var inVaultRaw = hasCol('inVault') ? String(row.inVault || '').trim() : '';
+    var parsedInVault = hasCol('inVault') ? parseVaultFlag(inVaultRaw) : undefined;
+    var inVault = parsedInVault === undefined ? !!(base && base.inVault) : parsedInVault;
     var lineErrors = [];
 
     var protocol = (base && base.protocol) || 'ssh';
@@ -241,7 +247,9 @@ function parse(text, existingConnections, opts) {
     if (authType === 'key' && !privateKeyPath) lineErrors.push('私钥认证需要填写私钥路径');
     if (authType && authType !== 'password' && passwordFromRef) lineErrors.push('只有密码认证支持“密码同”');
     if (passwordFromRef && passwordRaw && passwordRaw !== '-') lineErrors.push('“密码”和“密码同”只能填写一项');
-    if (passwordFromRef && id && passwordFromRef === id) lineErrors.push('“密码同”不能指向自身');
+    if (passwordFromRef && !isShareRef(passwordFromRef)) lineErrors.push('“密码同”只支持“用户名@主机”格式');
+    if (passwordFromRef && passwordFromRef === username + '@' + host) lineErrors.push('“密码同”不能指向自身');
+    if (parsedInVault === null) lineErrors.push('“保险箱”列只支持填写 Y 或 N');
     if (!name) name = (username ? username + '@' : '') + host;
     if (lineErrors.length) {
       lineErrors.forEach(function (m) { errors.push(errPrefix + m); });
@@ -254,7 +262,7 @@ function parse(text, existingConnections, opts) {
       isNew: !id,
       profile: {
         name: name, group: group, host: host, port: port, username: username,
-        authType: authType, privateKeyPath: privateKeyPath, agent: agent
+        authType: authType, privateKeyPath: privateKeyPath, agent: agent, inVault: !!inVault
       },
       passwordRaw: passwordRaw,
       passwordFromRef: passwordFromRef,
@@ -291,37 +299,22 @@ function parse(text, existingConnections, opts) {
   items.forEach(function (item, idx) {
     if (!item.passwordFromRef) return;
     var ref = String(item.passwordFromRef).trim();
-    var buckets = [[], [], [], []];
+    var matchedEntities = [];
     entities.forEach(function (e) {
       if (e.kind === 'item' && e.itemIndex === idx) return;
-      if (e.kind === 'existing' && e.id && e.id === ref) buckets[0].push(e);
-      else if (e.name && e.name === ref) buckets[1].push(e);
-      else if (ref === e.username + '@' + e.host || ref === e.username + '@' + e.host + ':' + e.port) buckets[2].push(e);
-      else if (ref === e.host || ref === e.host + ':' + e.port) buckets[3].push(e);
+      if (ref !== e.username + '@' + e.host) return;
+      var exists = matchedEntities.some(function (x) { return x.kind === e.kind && x.itemIndex === e.itemIndex && x.id === e.id; });
+      if (!exists) matchedEntities.push(e);
     });
-    var matched = null;
-    for (var b = 0; b < buckets.length; b++) {
-      if (!buckets[b].length) continue;
-      var uniqEntities = [];
-      buckets[b].forEach(function (e) {
-        var exists = uniqEntities.some(function (x) { return x.kind === e.kind && x.itemIndex === e.itemIndex && x.id === e.id; });
-        if (!exists) uniqEntities.push(e);
-      });
-      if (uniqEntities.length > 1) {
-        errors.push('第 ' + item.line + ' 行：“密码同”匹配到多个连接（' + uniqEntities.map(function (e) {
-          return e.name || e.host || e.id;
-        }).join('、') + '），请改用 id 或 用户名@主机 指定');
-        matched = null;
-        buckets = [];
-        break;
-      }
-      matched = uniqEntities[0];
-      break;
+    if (matchedEntities.length > 1) {
+      errors.push('第 ' + item.line + ' 行：“密码同”匹配到多个连接（' + matchedEntities.map(function (e) {
+        return e.username + '@' + e.host;
+      }).join('、') + '），请确保用户名@主机唯一');
+      return;
     }
+    var matched = matchedEntities[0] || null;
     if (!matched) {
-      if (!errors.some(function (m) { return m.indexOf('第 ' + item.line + ' 行：“密码同”') === 0; })) {
-        errors.push('第 ' + item.line + ' 行：“密码同”找不到连接：' + ref);
-      }
+      errors.push('第 ' + item.line + ' 行：“密码同”找不到连接：' + ref + '（格式：用户名@主机）');
       return;
     }
     if (matched.kind === 'existing' && matched.id && deletedSet[matched.id]) {
@@ -359,4 +352,4 @@ function parse(text, existingConnections, opts) {
   };
 }
 
-module.exports = { COLUMNS, HEADER_ROW, HEADER_LINES, serialize, parse, parseDelimited, detectSeparator, aliasOf };
+module.exports = { COLUMNS, HEADER_ROW, serialize, parse, parseDelimited, detectSeparator, aliasOf, isShareRef, shareRefFor };
