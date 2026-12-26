@@ -543,7 +543,8 @@ function fakeProc(pid, ppid, comm, argv, opts) {
   return {
     pid: pid, ppid: ppid, pgrp: opts.pgrp || pid, tpgid: opts.tpgid || 0,
     stat: opts.stat || 'S', comm: comm, argv: argv,
-    tty: opts.tty || '', startTicks: Math.max(0, Math.round((uptime - ageSec) * hz))
+    tty: opts.tty || '', cwd: opts.cwd || '',
+    startTicks: Math.max(0, Math.round((uptime - ageSec) * hz))
   };
 }
 
@@ -560,7 +561,7 @@ test('SSH: 通过远程进程状态自动识别嵌套目标（支持脚本/配�
     function baseProbeOut() {
       var procs = [
         fakeProc(100, 1, 'sshd', ['sshd: tester@pts/0'], { ageSec: 500 }),
-        fakeProc(200, 100, 'bash', ['-bash'], { ageSec: 300, tty: 'pts/0', tpgid: baseState.sshArgv ? 300 : 200 }),
+        fakeProc(200, 100, 'bash', ['-bash'], { ageSec: 300, tty: 'pts/0', tpgid: baseState.sshArgv ? 300 : 200, cwd: '/home/tester/project' }),
         fakeProc(500, 100, 'sh', ['sh', '-c', 'probe'], { ageSec: 0 })
       ];
       if (baseState.sshArgv) {
@@ -597,6 +598,7 @@ test('SSH: 通过远程进程状态自动识别嵌套目标（支持脚本/配�
     assert.equal(probe.supported, true);
     assert.equal(probe.mode, 'base');
     assert.equal(probe.shellPid, 200);
+    assert.equal(probe.cwd, '/home/tester/project');
     assert.ok(probe.ssh);
     assert.equal(probe.ssh.host, '10.9.8.7');
     assert.equal(probe.ssh.port, 2202);
@@ -645,7 +647,7 @@ test('SSH: 通过远程进程状态自动识别嵌套目标（支持脚本/配�
         fakeProc(800, 1, 'sshd', ['sshd: control'], { ageSec: 30 }),
         fakeProc(700, 1, 'sshd', ['sshd: tester@pts/1'], { ageSec: 300 }),
         fakeProc(710, 1, 'sshd', ['sshd: other@pts/2'], { ageSec: 300 }),
-        fakeProc(720, 700, 'bash', ['-bash'], { ageSec: 100, tty: 'pts/1', tpgid: bState.sshArgv ? 730 : 720 }),
+        fakeProc(720, 700, 'bash', ['-bash'], { ageSec: 100, tty: 'pts/1', tpgid: bState.sshArgv ? 730 : 720, cwd: '/srv/app' }),
         fakeProc(760, 710, 'zsh', ['-zsh'], { ageSec: 5, tty: 'pts/2', tpgid: 760 }),
         fakeProc(900, 800, 'sh', ['sh', '-c', 'probe'], { ageSec: 0 })
       ];
@@ -673,6 +675,7 @@ test('SSH: 通过远程进程状态自动识别嵌套目标（支持脚本/配�
     assert.equal(nestedProbe.supported, true);
     assert.equal(nestedProbe.mode, 'nested');
     assert.equal(nestedProbe.shellPid, 720);
+    assert.equal(nestedProbe.cwd, '/srv/app');
     assert.ok(nestedProbe.ssh);
     assert.equal(nestedProbe.ssh.host, 'host-c');
     assert.equal(nestedProbe.ssh.port, 22);

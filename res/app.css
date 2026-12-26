@@ -389,6 +389,7 @@ input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px;
 .term-wrap { position: relative; min-height: 0; min-width: 0; background: #0a1120; }
 .term-sftp { min-height: 0; min-width: 0; border-top: 1px solid var(--border); background: #0a1120; overflow: hidden; display: grid; }
 .term-sftp.hidden { display: none; }
+.term-sftp-loading { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 16px; text-align: center; }
 .term-host { position: absolute; inset: 0; padding: 8px 8px 8px 12px; overflow: hidden; }
 .term-host .xterm { height: 100%; }
 .term-host .xterm-viewport { background-color: transparent !important; }

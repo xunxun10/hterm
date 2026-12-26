@@ -660,3 +660,103 @@ test('vault: 跳板机引用校验、级联清理与 X11 字段持久化', async
   assert.equal(after.jumpConnectionId, '');
   assert.equal(after.requiresVault, false);
 });
+
+test('vault: 复制连接弹框保存时按需继承原连接密码与私钥口令', async function () {
+  var dir = tmpDir();
+  var v = newVault(dir);
+  await v.init();
+  var src = v.upsertConnection({ name: 'src', host: '10.0.0.1', username: 'root', authType: 'password' }, { password: 'src-pw' });
+  assert.equal(v.listConnections().length, 1);
+
+  // 弹框保存前不会自动产生副本
+  var copy = v.upsertConnection({ name: 'src 副本', host: '10.0.0.2', username: 'root', authType: 'password' }, { copySecretFromId: src.id });
+  assert.notEqual(copy.id, src.id);
+  assert.equal(v.listConnections().length, 2);
+  assert.equal(copy.hasPassword, true);
+  assert.equal(v.getConnectionForConnect(copy.id).secret.password, 'src-pw');
+  // 来源之后修改密码不影响已保存的副本
+  v.upsertConnection({ id: src.id, name: 'src', host: '10.0.0.1', username: 'root', authType: 'password' }, { password: 'new-src-pw' });
+  assert.equal(v.getConnectionForConnect(src.id).secret.password, 'new-src-pw');
+  assert.equal(v.getConnectionForConnect(copy.id).secret.password, 'src-pw');
+
+  // 输入新密码时覆盖继承；显式不复制（null）时不保存密码
+  var override = v.upsertConnection({ name: 'src 副本 2', host: '10.0.0.3', username: 'root', authType: 'password' }, { copySecretFromId: src.id, password: 'own-pw' });
+  assert.equal(v.getConnectionForConnect(override.id).secret.password, 'own-pw');
+  var skipped = v.upsertConnection({ name: 'src 副本 3', host: '10.0.0.4', username: 'root', authType: 'password' }, { copySecretFromId: src.id, password: null });
+  assert.equal(skipped.hasPassword, false);
+  assert.equal(v.getConnectionForConnect(skipped.id).secret.password, undefined);
+
+  // 私钥口令同样按需继承、覆盖或跳过
+  var keySrc = v.upsertConnection({ name: 'key-src', host: '10.0.0.5', username: 'root', authType: 'key', privateKeyPath: '~/.ssh/id_ed25519' }, { passphrase: 'key-pp' });
+  var keyCopy = v.upsertConnection({ name: 'key 副本', host: '10.0.0.6', username: 'root', authType: 'key', privateKeyPath: '~/.ssh/id_ed25519' }, { copySecretFromId: keySrc.id });
+  assert.equal(keyCopy.hasPassphrase, true);
+  assert.equal(v.getConnectionForConnect(keyCopy.id).secret.passphrase, 'key-pp');
+  var keyOverride = v.upsertConnection({ name: 'key 副本 2', host: '10.0.0.7', username: 'root', authType: 'key', privateKeyPath: '~/.ssh/id_ed25519' }, { copySecretFromId: keySrc.id, passphrase: 'own-pp' });
+  assert.equal(v.getConnectionForConnect(keyOverride.id).secret.passphrase, 'own-pp');
+  var keySkipped = v.upsertConnection({ name: 'key 副本 3', host: '10.0.0.8', username: 'root', authType: 'key', privateKeyPath: '~/.ssh/id_ed25519' }, { copySecretFromId: keySrc.id, passphrase: null });
+  assert.equal(keySkipped.hasPassphrase, false);
+
+  // 共用密码连接保存副本时仍共用来源
+  var base = v.upsertConnection({ name: 'base', host: '10.0.0.9', username: 'root', authType: 'password' }, { password: 'shared-pw' });
+  var child = v.upsertConnection({ name: 'child', host: '10.0.0.10', username: 'root', authType: 'password', passwordFrom: base.id }, {});
+  var childCopy = v.upsertConnection({ name: 'child 副本', host: '10.0.0.11', username: 'root', authType: 'password', passwordFrom: base.id }, { copySecretFromId: child.id });
+  assert.equal(childCopy.passwordFrom, base.id);
+  assert.equal(childCopy.hasPassword, true);
+  assert.equal(v.getConnectionForConnect(childCopy.id).secret.password, 'shared-pw');
+
+  // 来源不存在时拒绝保存
+  assert.throws(function () {
+    v.upsertConnection({ name: 'bad', host: '10.0.0.12', username: 'root', authType: 'password' }, { copySecretFromId: 'missing-id' });
+  }, /原连接不存在/);
+
+  // 主机范围复制同样把原连接密码带入每个新连接
+  var range = v.upsertConnection({ name: 'range', host: '10.0.1.10-11', username: 'root', authType: 'password' }, { copySecretFromId: src.id });
+  assert.equal(range.created, 2);
+  assert.equal(range.connections.length, 2);
+  range.connections.forEach(function (c) {
+    assert.equal(c.hasPassword, true);
+    assert.equal(v.getConnectionForConnect(c.id).secret.password, 'new-src-pw');
+  });
+
+  // 重启后副本凭据仍然保留
+  var v2 = newVault(dir);
+  await v2.init();
+  assert.equal(v2.getConnectionForConnect(copy.id).secret.password, 'src-pw');
+  assert.equal(v2.getConnectionForConnect(keyCopy.id).secret.passphrase, 'key-pp');
+});
+
+test('vault: 从保险箱连接复制凭据需要先解锁并写入目标分区', async function () {
+  var dir = tmpDir();
+  var file = path.join(dir, 'vault.json');
+  var v = newVault(dir);
+  await v.init();
+  var vaulted = v.upsertConnection({ name: 'v', host: '10.0.0.1', username: 'root', authType: 'password', inVault: true }, { password: 'vault-src-secret' });
+  await v.setMasterPassword('', 'master-pass-1');
+  v.lockVault();
+
+  // 来源在保险箱且已锁定时无法读取其密码，且不会写入任何新连接
+  assert.throws(function () {
+    v.upsertConnection({ name: 'normal-copy', host: '10.0.0.2', username: 'root', authType: 'password', inVault: false }, { copySecretFromId: vaulted.id });
+  }, /保险箱已锁定/);
+  assert.equal(v.listConnections().length, 1);
+
+  await v.unlockWithMaster('master-pass-1');
+  var normalCopy = v.upsertConnection({ name: 'normal-copy', host: '10.0.0.2', username: 'root', authType: 'password', inVault: false }, { copySecretFromId: vaulted.id });
+  assert.equal(normalCopy.inVault, false);
+  assert.equal(normalCopy.hasPassword, true);
+  assert.equal(v.getConnectionForConnect(normalCopy.id).secret.password, 'vault-src-secret');
+  assert.equal(fs.readFileSync(file, 'utf8').includes('vault-src-secret'), false);
+
+  var vaultCopy = v.upsertConnection({ name: 'vault-copy', host: '10.0.0.3', username: 'root', authType: 'password', inVault: true }, { copySecretFromId: vaulted.id });
+  assert.equal(vaultCopy.inVault, true);
+  assert.equal(vaultCopy.hasPassword, true);
+  assert.equal(v.getConnectionForConnect(vaultCopy.id).secret.password, 'vault-src-secret');
+
+  // 锁定保险箱后普通区副本仍可用，保险箱副本不可访问
+  v.lockVault();
+  assert.equal(v.getConnectionForConnect(normalCopy.id).secret.password, 'vault-src-secret');
+  assert.throws(function () { v.getConnectionForConnect(vaultCopy.id); }, /保险箱已锁定/);
+  await v.unlockWithMaster('master-pass-1');
+  assert.equal(v.getConnectionForConnect(vaultCopy.id).secret.password, 'vault-src-secret');
+});
+

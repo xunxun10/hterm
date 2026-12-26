@@ -63,56 +63,63 @@
     if (!Array.isArray(argv) || argv.length < 2) return null;
     var cmd = String(argv[0] || '');
     if (!/(^|[\/\\])(ssh|dbclient)(\.exe)?$/i.test(cmd)) return null;
-    var configArgs = [];
+    var optArgs = [];
     var port = 0;
     var optUser = '';
     var proxyJump = '';
     var dest = null;
+    var destArg = '';
     var endOpts = false;
+
+    // 部分平台的 OpenSSH（如 GNU/Linux）允许把选项放在目标主机之后（例如 `ssh host -p 2222`）。
+    // 选项统一收集到目标主机之前，再传给 `ssh -G`，目标主机之后的非选项仍视为远程命令。
+    function consumeOption(a) {
+      optArgs.push(a);
+      var j = 1;
+      while (j < a.length) {
+        var c = a.charAt(j);
+        if (REJECT_FLAGS.indexOf(c) >= 0) return false;
+        if (ARG_OPTS.indexOf(c) >= 0) {
+          var val;
+          if (j + 1 < a.length) {
+            val = a.slice(j + 1);
+          } else {
+            i++;
+            if (i >= argv.length) return false;
+            val = String(argv[i]);
+            optArgs.push(val);
+          }
+          if (c === 'p') {
+            if (!/^\d+$/.test(val)) return false;
+            port = parseInt(val, 10);
+            if (port < 1 || port > 65535) return false;
+          } else if (c === 'l') {
+            optUser = val;
+          } else if (c === 'J') {
+            proxyJump = val;
+          }
+          break;
+        }
+        j++;
+      }
+      return true;
+    }
 
     for (var i = 1; i < argv.length; i++) {
       var a = String(argv[i]);
-      if (!dest) {
-        if (!endOpts && a === '--') { endOpts = true; configArgs.push(a); continue; }
-        if (!endOpts && a.charAt(0) === '-' && a.length > 1) {
-          configArgs.push(a);
-          var j = 1;
-          while (j < a.length) {
-            var c = a.charAt(j);
-            if (REJECT_FLAGS.indexOf(c) >= 0) return null;
-            if (ARG_OPTS.indexOf(c) >= 0) {
-              var val;
-              if (j + 1 < a.length) {
-                val = a.slice(j + 1);
-              } else {
-                i++;
-                if (i >= argv.length) return null;
-                val = String(argv[i]);
-                configArgs.push(val);
-              }
-              if (c === 'p') {
-                if (!/^\d+$/.test(val)) return null;
-                port = parseInt(val, 10);
-                if (port < 1 || port > 65535) return null;
-              } else if (c === 'l') {
-                optUser = val;
-              } else if (c === 'J') {
-                proxyJump = val;
-              }
-              break;
-            }
-            j++;
-          }
-          continue;
-        }
-        if (!a) return null;
-        dest = parseDestination(a);
-        if (!dest) return null;
-        configArgs.push(a);
+      if (!endOpts && a === '--') { endOpts = true; optArgs.push(a); continue; }
+      if (!endOpts && a.charAt(0) === '-' && a.length > 1) {
+        if (!consumeOption(a)) return null;
         continue;
       }
-      // 目标主机之后出现参数说明是远程命令（非交互式 Shell）
-      return null;
+      if (dest) {
+        // 目标主机之后出现非选项参数，说明是远程命令（非交互式 Shell）
+        return null;
+      }
+      if (!a) return null;
+      dest = parseDestination(a);
+      if (!dest) return null;
+      destArg = a;
     }
 
     if (!dest) return null;
@@ -127,7 +134,7 @@
       port: finalPort,
       username: username,
       proxyJump: proxyJump,
-      configArgs: configArgs
+      configArgs: optArgs.concat([destArg])
     };
   }
 

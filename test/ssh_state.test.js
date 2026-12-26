@@ -26,7 +26,7 @@ test('远程进程探测：解析 /proc 输出并自动识别前台 ssh（含脚
     selfPid: 500, user: 'tester', uptime: uptime, hz: hz,
     processes: [
       proc({ pid: 100, ppid: 1, comm: 'sshd', argv: ['sshd: tester@pts/0'], tty: '' }, now, hz, uptime),
-      proc({ pid: 200, ppid: 100, pgrp: 200, tpgid: 300, comm: 'bash', argv: ['-bash'], tty: 'pts/0', ageSec: 120 }, now, hz, uptime),
+      proc({ pid: 200, ppid: 100, pgrp: 200, tpgid: 300, comm: 'bash', argv: ['-bash'], tty: 'pts/0', ageSec: 120, cwd: '/home/tester/project' }, now, hz, uptime),
       proc({ pid: 210, ppid: 200, pgrp: 300, tpgid: 300, comm: 'bash', argv: ['bash', '/home/tester/connect-prod.sh'], tty: 'pts/0', ageSec: 20 }, now, hz, uptime),
       proc({ pid: 300, ppid: 210, pgrp: 300, tpgid: 300, stat: 'S+', comm: 'ssh', argv: ['ssh', '-p', '2222', '-o', 'User=tester', 'prod-alias'], tty: 'pts/0', ageSec: 2 }, now, hz, uptime),
       proc({ pid: 301, ppid: 200, pgrp: 301, tpgid: 300, comm: 'ssh', argv: ['ssh', 'background-host'], tty: 'pts/0', ageSec: 3 }, now, hz, uptime),
@@ -42,6 +42,7 @@ test('远程进程探测：解析 /proc 输出并自动识别前台 ssh（含脚
   var shell = sshState.findBaseShell(parsed, 0);
   assert.ok(shell);
   assert.equal(shell.pid, 200);
+  assert.equal(shell.cwd, '/home/tester/project');
   var found = sshState.findChildSsh(parsed, shell.pid);
   assert.ok(found);
   assert.equal(found.pid, 300);
@@ -117,6 +118,29 @@ test('远程进程探测：无 /proc 时回退到 ps 输出', function () {
   assert.ok(found);
   assert.equal(found.invocation.host, 'prod-alias');
   assert.ok(found.startMs <= now);
+});
+
+test('远程进程探测：读取 Shell 工作目录并忽略已删除或非法路径', function () {
+  var now = 1700000000000;
+  var snapshot = {
+    selfPid: 500, user: 'tester', uptime: 10000, hz: 100,
+    processes: [
+      proc({ pid: 100, ppid: 1, comm: 'sshd', argv: ['sshd'], tty: '' }, now, 100, 10000),
+      proc({ pid: 200, ppid: 100, comm: 'bash', argv: ['-bash'], tty: 'pts/0', ageSec: 120, cwd: '/opt/projects/deleted (deleted)' }, now, 100, 10000),
+      proc({ pid: 201, ppid: 100, comm: 'bash', argv: ['-bash'], tty: 'pts/1', ageSec: 120, cwd: 'relative/path' }, now, 100, 10000),
+      proc({ pid: 202, ppid: 100, comm: 'bash', argv: ['-bash'], tty: 'pts/2', ageSec: 120, cwd: '/home/tester/项目 目录' }, now, 100, 10000),
+      proc({ pid: 500, ppid: 100, comm: 'sh', argv: ['sh', '-c', 'probe'], tty: '', ageSec: 0 }, now, 100, 10000)
+    ]
+  };
+  var parsed = parseSnapshot(snapshot, now);
+  var byPid = {};
+  parsed.processes.forEach(function (p) { byPid[p.pid] = p; });
+  assert.equal(byPid[200].cwd, '');
+  assert.equal(byPid[201].cwd, '');
+  assert.equal(byPid[202].cwd, '/home/tester/项目 目录');
+  var cmd = sshState.buildProbeCommand();
+  assert.ok(cmd.indexOf('readlink "$d/cwd"') >= 0);
+  assert.ok(cmd.indexOf('"$tty" "$cwd"') >= 0);
 });
 
 test('ssh -G 输出解析：解析 HostName / User / Port，忽略 ProxyJump=none', function () {

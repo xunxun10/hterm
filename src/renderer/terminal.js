@@ -103,35 +103,6 @@
     return out.join('/') || '.';
   }
 
-  function parseCdLine(line) {
-    var s = String(line || '').trim();
-    if (!s) return null;
-    if (/[;&|`$<>]/.test(s)) return null;
-    var m = /^(cd|pushd)(?:\s+(.*))?$/.exec(s);
-    if (!m) return null;
-    var arg = (m[2] || '').trim();
-    if (!arg) return { cmd: m[1], arg: '' };
-    var out = '';
-    var quote = '';
-    for (var i = 0; i < arg.length; i++) {
-      var ch = arg.charAt(i);
-      if (quote) {
-        if (ch === quote) quote = '';
-        else if (ch === '\\' && quote === '"' && i + 1 < arg.length) { out += arg.charAt(++i); }
-        else out += ch;
-      } else if (ch === '"' || ch === "'") {
-        quote = ch;
-      } else if (ch === '\\' && i + 1 < arg.length) {
-        out += arg.charAt(++i);
-      } else if (/\s/.test(ch)) {
-        break;
-      } else {
-        out += ch;
-      }
-    }
-    return { cmd: m[1], arg: out };
-  }
-
   function TerminalTabs(app) {
     this.app = app;
     this.tabs = new Map();
@@ -156,8 +127,6 @@
     tab.connecting = false;
     tab.remoteHome = '';
     tab.cwd = '';
-    tab.prevCwd = '';
-    tab._lineBuf = '';
     tab._sftp = null;
     tab.sshStack = [];
     tab.baseTarget = null;
@@ -297,7 +266,6 @@
       controlError: '',
       _controlSeq: 0,
       cwd: '',
-      prevCwd: '',
       remoteHome: ''
     };
   };
@@ -314,12 +282,10 @@
     var old = tab.activeTarget;
     if (old) {
       old.cwd = tab.cwd;
-      old.prevCwd = tab.prevCwd;
       old.remoteHome = tab.remoteHome;
     }
     tab.activeTarget = next;
     tab.cwd = next.cwd || '';
-    tab.prevCwd = next.prevCwd || '';
     tab.remoteHome = next.remoteHome || '';
   };
 
@@ -374,13 +340,10 @@
     tab.sshStack = [];
     if (!tab.baseTarget) tab.baseTarget = this._makeBaseTarget(tab);
     tab.baseTarget.cwd = '';
-    tab.baseTarget.prevCwd = '';
     tab.baseTarget.remoteHome = '';
     tab.activeTarget = tab.baseTarget;
     tab.cwd = '';
-    tab.prevCwd = '';
     tab.remoteHome = '';
-    tab._lineBuf = '';
     this._applyTargetUi(tab);
   };
 
@@ -476,6 +439,15 @@
         return;
       }
       var info = res.data || {};
+      // 用远程 Shell 的真实工作目录校准本地 cd 跟踪，避免 Tab 补全、行编辑等导致路径偏差
+      var targetNode = depth === 0 ? (tab.baseTarget || this._makeBaseTarget(tab)) : tab.sshStack[depth - 1];
+      if (targetNode && typeof info.cwd === 'string' && info.cwd.charAt(0) === '/' && !/[\x00-\x1f\x7f]/.test(info.cwd)) {
+        if (targetNode.cwd !== info.cwd) {
+          targetNode.cwd = info.cwd;
+          if (this._currentTarget(tab) === targetNode) tab.cwd = targetNode.cwd;
+          this._updateTransferMenu(tab);
+        }
+      }
       if (!info.supported) return;
       var ssh = info.ssh || null;
       if (!ssh) {
@@ -588,11 +560,28 @@
   TerminalTabs.prototype._setCwd = function (tab, path) {
     if (!path || path.charAt(0) !== '/') return;
     if (tab.cwd !== path) {
-      tab.prevCwd = tab.cwd || '';
       tab.cwd = path;
       this._currentTarget(tab).cwd = path;
     }
     this._updateTransferMenu(tab);
+  };
+
+  TerminalTabs.prototype._revealTransferPane = function (tab) {
+    if (!tab || !tab.transferPaneEl) return;
+    tab.transferPaneEl.classList.remove('hidden');
+    tab.termBodyEl.classList.add('with-transfer');
+  };
+
+  TerminalTabs.prototype._showTransferLoading = function (tab, text) {
+    this._revealTransferPane(tab);
+    if (!tab || !tab.transferPaneEl || tab._sftp) return;
+    if (tab.transferPaneEl.querySelector('.term-sftp-loading')) return;
+    tab.transferPaneEl.innerHTML = '';
+    tab.transferPaneEl.appendChild(UI.el('div', { className: 'term-sftp-loading' }, [
+      UI.el('div', { className: 'spinner' }),
+      UI.el('div', { className: 'overlay-detail', text: text || '正在定位远程目录…' })
+    ]));
+    this.fitTab(tab);
   };
 
   TerminalTabs.prototype._openSftpAt = async function (tab, remotePath) {
@@ -602,19 +591,24 @@
       UI.toast('请等待 SSH 连接成功后再打开文件传输', 'info');
       return;
     }
+    var seq = (tab._openTransferSeq || 0) + 1;
+    tab._openTransferSeq = seq;
+    // 先立即显示面板与加载状态，远程探测在下方异步完成，避免点击后迟迟没有反应
+    this._showTransferLoading(tab);
+    this._updateTransferMenu(tab);
+    this.fitTab(tab);
     // 仅在触发文件传输时探测一次当前 SSH 层次，避免后台定时探测对终端造成干扰
     await this._runProbeChain(tab);
-    if (tab.disposed) return;
+    if (tab.disposed || seq !== tab._openTransferSeq) return;
     if (!tab.sessionId || tab.status !== 'connected') {
       UI.toast('请等待 SSH 连接成功后再打开文件传输', 'info');
       return;
     }
     var activeTarget = this._currentTarget(tab);
-    var remoteTarget = remotePath || tab.cwd || tab.remoteHome || '';
+    var remoteTarget = remotePath || activeTarget.cwd || tab.cwd || tab.remoteHome || '';
     // 面板已打开且在线、目标主机未变化：每次点击都同步到终端当前目录
     if (tab._sftp && !tab._sftp.disposed && tab._sftp.online && tab._sftp.targetKey === activeTarget.key) {
-      tab.transferPaneEl.classList.remove('hidden');
-      tab.termBodyEl.classList.add('with-transfer');
+      this._revealTransferPane(tab);
       this.app.sftpTabs.syncPath(tab._sftp, remoteTarget);
       this._updateTransferMenu(tab);
       this.fitTab(tab);
@@ -622,8 +616,8 @@
       return;
     }
     if (tab._sftp) this._closeTransfer(tab);
-    tab.transferPaneEl.classList.remove('hidden');
-    tab.termBodyEl.classList.add('with-transfer');
+    tab.transferPaneEl.innerHTML = '';
+    this._revealTransferPane(tab);
     var openedKey = activeTarget.key;
     var openedGen = tab._stateGen;
     var onHome = function (home) {
@@ -640,9 +634,13 @@
       }
       self._updateTransferMenu(tab);
     };
-    var onClose = function () { self._closeTransfer(tab); };
+    var onClose = function () {
+      tab._openTransferSeq = (tab._openTransferSeq || 0) + 1;
+      self._closeTransfer(tab);
+    };
     if (activeTarget.nested) {
       if (!activeTarget.jump || !activeTarget.jump.sessionId) {
+        tab.transferPaneEl.innerHTML = '';
         tab.transferPaneEl.classList.add('hidden');
         tab.termBodyEl.classList.remove('with-transfer');
         UI.toast('原 SSH 会话已断开，无法转发到 ' + activeTarget.name, 'error');
@@ -659,6 +657,10 @@
         if (nowTarget.key !== openedKey) {
           if (tab._sftp && tab._sftp.targetKey === openedKey) self._closeTransfer(tab);
           self._openSftpAt(tab, '');
+        } else if (tab._sftp && tab._sftp.targetKey === openedKey) {
+          // 控制会话建立后已探明嵌套主机 Shell 的真实目录，SFTP 初始化时直接使用该目录
+          var nestedCwd = nowTarget.cwd || tab.cwd || '';
+          if (!remotePath && nestedCwd) tab._sftp.prevRemotePath = nestedCwd;
         }
       };
       var seedSessionId = activeTarget.controlState === 'ready' ? (activeTarget.controlSessionId || '') : '';
@@ -687,7 +689,7 @@
   };
 
   TerminalTabs.prototype.openEmbeddedTransfer = function (tab, remotePath) {
-    this._openSftpAt(tab, remotePath || tab.cwd || tab.remoteHome || '');
+    this._openSftpAt(tab, remotePath || '');
   };
 
   TerminalTabs.prototype._closeTransfer = function (tab) {
@@ -719,58 +721,6 @@
       }
       self._updateTransferMenu(tab);
     }).catch(function () {});
-  };
-
-  TerminalTabs.prototype._trackInput = function (tab, data) {
-    if (typeof data !== 'string' || !data) return;
-    for (var i = 0; i < data.length; i++) {
-      var ch = data.charAt(i);
-      var code = ch.charCodeAt(0);
-      if (ch === '\r' || ch === '\n') {
-        var line = tab._lineBuf || '';
-        tab._lineBuf = '';
-        if (line) this._handleCommandLine(tab, line);
-      } else if (code === 127 || code === 8) {
-        tab._lineBuf = (tab._lineBuf || '').slice(0, -1);
-      } else if (code === 4) {
-        // 空行 Ctrl+D 可能退出远程 shell；SSH 层次留到触发文件传输时再探测
-      } else if (code === 3 || code === 21) {
-        tab._lineBuf = '';
-      } else if (code === 27) {
-        // 跳过方向键等 ANSI 转义序列，避免污染命令行缓冲
-        if (i + 1 < data.length && data.charAt(i + 1) === '[') {
-          i += 2;
-          while (i < data.length && !/[A-Za-z~]/.test(data.charAt(i))) i++;
-        }
-      } else if (code >= 32) {
-        tab._lineBuf = (tab._lineBuf || '') + ch;
-        if (tab._lineBuf.length > 4096) tab._lineBuf = tab._lineBuf.slice(-4096);
-      }
-    }
-  };
-
-  TerminalTabs.prototype._handleCommandLine = function (tab, line) {
-    // 仅保留终端当前目录的本地跟踪；SSH 层次完全由远程进程状态自动识别
-    var parsed = parseCdLine(line);
-    if (!parsed) return;
-    if (parsed.cmd === 'pushd' && !parsed.arg) return;
-    var arg = parsed.arg;
-    var base = tab.cwd || tab.remoteHome || '';
-    var next = '';
-    if (!arg) {
-      next = tab.remoteHome || '';
-    } else if (arg === '-') {
-      next = tab.prevCwd || '';
-    } else if (arg === '~') {
-      next = tab.remoteHome || '';
-    } else if (arg.indexOf('~/') === 0) {
-      if (tab.remoteHome) next = normalizePosix(tab.remoteHome + '/' + arg.slice(2));
-    } else if (arg.charAt(0) === '/') {
-      next = normalizePosix(arg);
-    } else if (base && base.charAt(0) === '/') {
-      next = normalizePosix(base + '/' + arg);
-    }
-    if (next && next.charAt(0) === '/') this._setCwd(tab, next);
   };
 
   TerminalTabs.prototype.applyTheme = function () {
@@ -838,7 +788,7 @@
     });
     term.onData(function (data) {
       if (!tab.termId || tab.disposed) return;
-      self._trackInput(tab, data);
+      // 输入只转发到 SSH 会话，不在本地缓存、解析或记录按键内容
       // 输入走 fire-and-forget 通道，避免每按一个键都等待 IPC 返回
       if (typeof window.hterm.writeTerm === 'function') {
         window.hterm.writeTerm(tab.termId, data);

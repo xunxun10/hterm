@@ -713,13 +713,13 @@ class SshSessionManager {
     try {
       res = await this._execCapture(session.client, sshState.buildProbeCommand(), 8000);
     } catch (e) {
-      return { supported: false, mode: mode, shellPid: 0, shellStartMs: 0, ssh: null, reason: 'exec_failed' };
+      return { supported: false, mode: mode, shellPid: 0, shellStartMs: 0, cwd: '', ssh: null, reason: 'exec_failed' };
     }
     var receivedAt = Date.now();
     var snapshot = null;
     try { snapshot = sshState.parseProbeOutput(res.stdout, receivedAt); } catch (e) { snapshot = null; }
     if (!snapshot || !snapshot.processes || !snapshot.processes.length) {
-      return { supported: false, mode: mode, shellPid: 0, shellStartMs: 0, ssh: null, reason: 'unsupported' };
+      return { supported: false, mode: mode, shellPid: 0, shellStartMs: 0, cwd: '', ssh: null, reason: 'unsupported' };
     }
     var shell = null;
     if (mode === 'base') {
@@ -728,23 +728,25 @@ class SshSessionManager {
       shell = sshState.findNestedShell(snapshot, { startHintMs: startHintMs, cachedPid: session.nestedShellPid || 0 });
     }
     if (!shell) {
-      return { supported: true, mode: mode, shellPid: 0, shellStartMs: 0, ssh: null, reason: 'shell_not_found' };
+      return { supported: true, mode: mode, shellPid: 0, shellStartMs: 0, cwd: '', ssh: null, reason: 'shell_not_found' };
     }
     if (mode === 'base') session.baseShellPid = shell.pid;
     else session.nestedShellPid = shell.pid;
+    var shellCwd = typeof shell.cwd === 'string' ? shell.cwd : '';
     var found = sshState.findChildSsh(snapshot, shell.pid);
     if (!found) {
-      return { supported: true, mode: mode, shellPid: shell.pid, shellStartMs: shell.startMs || 0, ssh: null };
+      return { supported: true, mode: mode, shellPid: shell.pid, shellStartMs: shell.startMs || 0, cwd: shellCwd, ssh: null };
     }
     var resolved = await this._resolveDetectedSsh(session, snapshot, found.invocation);
     if (!resolved) {
-      return { supported: true, mode: mode, shellPid: shell.pid, shellStartMs: shell.startMs || 0, ssh: null };
+      return { supported: true, mode: mode, shellPid: shell.pid, shellStartMs: shell.startMs || 0, cwd: shellCwd, ssh: null };
     }
     return {
       supported: true,
       mode: mode,
       shellPid: shell.pid,
       shellStartMs: shell.startMs || 0,
+      cwd: shellCwd,
       ssh: Object.assign({}, resolved, {
         startMs: found.startMs || 0,
         pid: found.pid,

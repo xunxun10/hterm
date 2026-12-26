@@ -37,13 +37,14 @@ function buildProbeCommand() {
     '  for d in /proc/[0-9]*; do',
     '    p=${d#/proc/}',
     '    [ -r "$d/stat" ] || continue',
-    '    s=$(cat "$d/stat" 2>/dev/null) || continue',
+    '    IFS= read -r s < "$d/stat" 2>/dev/null || continue',
     '    rest=${s##*) }',
     '    set -- $rest',
     '    [ $# -ge 20 ] || continue',
-    '    comm=$(cat "$d/comm" 2>/dev/null | tr -d "\\n")',
+    '    comm=""; IFS= read -r comm < "$d/comm" 2>/dev/null',
     '    tty=$(readlink "$d/fd/0" 2>/dev/null)',
-    '    printf "HTPROC\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$p" "$2" "$3" "$6" "$1" "$20" "$comm" "$tty"',
+    '    cwd=$(readlink "$d/cwd" 2>/dev/null)',
+    '    printf "HTPROC\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$p" "$2" "$3" "$6" "$1" "$20" "$comm" "$tty" "$cwd"',
     '    cat "$d/cmdline" 2>/dev/null',
     '    printf "\\036\\n"',
     '  done',
@@ -192,7 +193,7 @@ function parseStartEpoch(receivedAt, uptime, startTicks, hz) {
 
 function parseProcRecord(buf, text, headerLine, contentStart, contentEnd, receivedAt, uptime, hz) {
   var fields = headerLine.split('\t');
-  // HTPROC pid ppid pgrp tpgid stat startTicks comm tty
+  // HTPROC pid ppid pgrp tpgid stat startTicks comm tty cwd
   if (fields.length < 8) return null;
   var pid = parseInt(fields[1], 10);
   var ppid = parseInt(fields[2], 10);
@@ -203,6 +204,8 @@ function parseProcRecord(buf, text, headerLine, contentStart, contentEnd, receiv
   var startTicks = parseInt(fields[6], 10) || 0;
   var comm = String(fields[7] || '').trim();
   var tty = normalizeTty(fields.length > 8 ? fields[8] : '');
+  var cwd = fields.length > 9 ? Buffer.from(String(fields[9] || ''), 'latin1').toString('utf8') : '';
+  if (cwd && (cwd.charAt(0) !== '/' || /[\x00-\x1f\x7f]/.test(cwd) || / \(deleted\)$/.test(cwd))) cwd = '';
   var args = [];
   if (contentEnd > contentStart) {
     var raw = buf.subarray(contentStart, contentEnd).toString('utf8');
@@ -213,7 +216,7 @@ function parseProcRecord(buf, text, headerLine, contentStart, contentEnd, receiv
   return {
     pid: pid, ppid: ppid, pgrp: pgrp, tpgid: tpgid, stat: stat,
     state: stat.charAt(0) || '',
-    comm: comm, tty: tty, argv: args,
+    comm: comm, tty: tty, cwd: cwd, argv: args,
     startMs: parseStartEpoch(receivedAt, uptime, startTicks, hz)
   };
 }
@@ -513,8 +516,8 @@ function encodeProcSnapshot(snapshot) {
   parts.push(Buffer.from('HTHZ ' + (snapshot.hz || 100) + '\n', 'latin1'));
   (snapshot.processes || []).forEach(function (p) {
     var tty = p.tty && p.tty.charAt(0) === '/' ? p.tty : (p.tty ? '/dev/' + p.tty : '');
-    var header = ['HTPROC', p.pid, p.ppid, p.pgrp || 0, p.tpgid || 0, p.stat || 'S', p.startTicks || 0, p.comm || baseName((p.argv || [])[0]), tty].join('\t') + '\n';
-    parts.push(Buffer.from(header, 'latin1'));
+    var header = ['HTPROC', p.pid, p.ppid, p.pgrp || 0, p.tpgid || 0, p.stat || 'S', p.startTicks || 0, p.comm || baseName((p.argv || [])[0]), tty, p.cwd || ''].join('\t') + '\n';
+    parts.push(Buffer.from(header, 'utf8'));
     if (p.argv && p.argv.length) {
       parts.push(Buffer.from(p.argv.join('\u0000') + '\u0000', 'utf8'));
     }

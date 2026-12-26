@@ -887,6 +887,31 @@ class Vault {
   }
 
   /**
+   * 新建连接时从指定来源连接复制已保存凭据（用于“复制连接”弹框保存）。
+   * 仅当用户未填写对应字段（undefined）时继承；null 或新值表示清除 / 覆盖。
+   */
+  _copySecretForNew(profile, secretInput) {
+    var out = {};
+    if (!profile || !secretInput || typeof secretInput.copySecretFromId !== 'string' || !secretInput.copySecretFromId) return out;
+    var needPassword = profile.authType === 'password' && !profile.passwordFrom && profile.rememberPassword && secretInput.password === undefined;
+    var needPassphrase = profile.authType === 'key' && profile.rememberPassphrase && secretInput.passphrase === undefined;
+    if (!needPassword && !needPassphrase) return out;
+    var src = this._findConnection(secretInput.copySecretFromId);
+    if (!src) throw new AppError('NOT_FOUND', '原连接不存在，无法复制已保存的凭据');
+    var map;
+    if (src.inVault) {
+      this._requireVaultUnlocked();
+      map = (this.vaultPayload && this.vaultPayload.secrets) || {};
+    } else {
+      map = this.normalPayload.secrets || {};
+    }
+    var stored = map[src.id] || {};
+    if (needPassword && typeof stored.password === 'string' && stored.password.length > 0) out.password = stored.password;
+    if (needPassphrase && typeof stored.passphrase === 'string' && stored.passphrase.length > 0) out.passphrase = stored.passphrase;
+    return out;
+  }
+
+  /**
    * @param {object} input 连接字段
    * @param {object} secretUpdate { password?: undefined保持 | null清除 | string设置, passphrase同理 }
    */
@@ -920,6 +945,8 @@ class Vault {
         ? (this.vaultPayload && this.vaultPayload.secrets) || {}
         : (this.normalPayload.secrets || {});
       secret = Object.assign({}, prevMap[prev.id] || {});
+    } else {
+      secret = this._copySecretForNew(profile, secretInput);
     }
 
     // 在单连接编辑中直接输入新密码时自动解除“共用密码”
@@ -995,7 +1022,7 @@ class Vault {
     this._validateShareRefs(this.normalPayload.connections.concat(profiles));
     this._validateJumpRefs(this.normalPayload.connections.concat(profiles));
     var secrets = profiles.map(function (profile) {
-      var secret = {};
+      var secret = self._copySecretForNew(profile, secretInput);
       if (profile.authType === 'password') {
         if (!profile.passwordFrom && profile.rememberPassword && typeof secretInput.password === 'string' && secretInput.password.length > 0) {
           secret.password = secretInput.password;

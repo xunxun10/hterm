@@ -385,13 +385,15 @@
     ]);
     var list = UI.el('div', { className: 'file-list', tabindex: '0' });
     var closeBtn = UI.el('button', { className: 'btn btn-ghost btn-sm sftp-close-btn', type: 'button', text: '关闭', title: tab.embedded ? '关闭下方的文件传输面板' : '关闭文件传输标签页' });
+    var connPort = parseInt(tab.connection.port, 10) || 22;
+    var connAddr = tab.connection.username + '@' + tab.connection.host + (connPort !== 22 ? ':' + connPort : '');
     var subTitle = tab.jump
       ? ('经连接“' + (tab.connection.viaLabel || '原 SSH 会话') + '”转发到 ' + tab.connection.username + '@' + tab.connection.host + ':' + tab.connection.port)
       : '';
     var pane = UI.el('div', { className: 'sftp-pane pane-remote', dataset: { pane: 'remote' } }, [
       UI.el('div', { className: 'sftp-pane-head' }, [
         UI.el('div', { className: 'sftp-pane-title', text: '远程文件' }),
-        UI.el('div', { className: 'sftp-pane-sub', text: tab.connection.username + '@' + tab.connection.host, title: subTitle }),
+        UI.el('div', { className: 'sftp-pane-sub', text: connAddr, title: subTitle }),
         UI.el('span', {
           className: 'sftp-pane-via' + (tab.jump ? '' : ' hidden'),
           text: tab.jump ? ('经 ' + (tab.connection.viaLabel || '原会话') + ' 转发') : '',
@@ -884,7 +886,8 @@
     } catch (e) {
       res = { ok: false, error: { message: (e && e.message) || '读取目录失败' } };
     }
-    if (tab.disposed || token !== st.loadToken) return false;
+    if (tab.disposed) return false;
+    if (token !== st.loadToken) return null;
     st.loading = false;
     if (!res || !res.ok) {
       if (!opts || !opts.quiet) UI.toast((res && res.error && res.error.message) || '读取目录失败', 'error');
@@ -1033,7 +1036,22 @@
     var target = tab.prevRemotePath || home;
     var ok = await this._navigate(tab, target, { quiet: true });
     if (tab.disposed) return;
-    if (!ok && target !== home) {
+    if (ok === false && target !== home) {
+      // 路径可能来自符号链接或非规范写法，先解析真实路径再重试一次
+      var resolved = '';
+      try {
+        var realRes = await window.hterm.invoke('sftp:realpath', { sftpId: tab.sftpId, path: target });
+        if (tab.disposed) return;
+        if (realRes && realRes.ok && realRes.data && realRes.data !== target) resolved = realRes.data;
+      } catch (e) {}
+      if (resolved) {
+        var retryOk = await this._navigate(tab, resolved, { quiet: true });
+        if (tab.disposed) return;
+        if (retryOk === true) {
+          tab.prevRemotePath = resolved;
+          return;
+        }
+      }
       UI.toast('远程目录不可用，已打开主目录：' + target, 'info');
       tab.prevRemotePath = home;
       await this._navigate(tab, home, { quiet: true });

@@ -41,6 +41,19 @@ test('ssh argv 解析：进程参数来自脚本/别名展开，不依赖终端�
 
   var dbclient = parseSshArgv(['/usr/bin/dbclient', 'host']);
   assert.equal(dbclient.host, 'host');
+
+  // 选项放在目标主机之后（GNU/Linux OpenSSH 支持），同主机不同端口也能识别
+  var trailingPort = parseSshArgv(['ssh', 'root@10.0.0.5', '-p', '2223']);
+  assert.equal(trailingPort.host, '10.0.0.5');
+  assert.equal(trailingPort.port, 2223);
+  assert.equal(trailingPort.username, 'root');
+  assert.deepEqual(trailingPort.configArgs, ['-p', '2223', 'root@10.0.0.5']);
+
+  var trailingMixed = parseSshArgv(['ssh', 'host', '-l', 'admin', '-p2224', '-v']);
+  assert.equal(trailingMixed.host, 'host');
+  assert.equal(trailingMixed.port, 2224);
+  assert.equal(trailingMixed.username, 'admin');
+  assert.deepEqual(trailingMixed.configArgs, ['-l', 'admin', '-p2224', '-v', 'host']);
 });
 
 test('ssh argv 解析：忽略非交互式/远程命令/后台转发进程', function () {
@@ -57,7 +70,8 @@ test('ssh argv 解析：忽略非交互式/远程命令/后台转发进程', fun
     ['ssh', '-V'],
     ['ssh', '-W', 'host:22', 'host'],
     ['ssh', 'host', 'uptime'],
-    ['ssh', 'host', '-p', '22'],
+    ['ssh', 'host', '-p', '2222', 'uptime'],
+    ['ssh', 'host', '-p'],
     ['ssh', '@host'],
     ['ssh', 'user@'],
     ['ssh', 'user@@host'],
