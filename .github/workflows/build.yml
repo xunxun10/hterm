@@ -316,7 +316,7 @@ jobs:
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
           linux_label_asset="hterm-linux-arm64.files.md5.txt"
-          win_label_asset="hterm-win32-x64.files.md5.win.txt"
+          win_label_asset="hterm-win32-x64.files.md5.txt"
           if [ ! -s release-files/dist.files.md5.txt ]; then
             echo "未找到 Linux ARM64 增量标签文件 dist.files.md5.txt" >&2
             exit 1
