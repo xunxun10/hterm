@@ -171,7 +171,7 @@ jobs:
           path: |
             dist/hterm-linux-arm64-${{ steps.version.outputs.version }}.zip
             dist/hterm-linux-arm64-${{ steps.version.outputs.version }}.zip.*
-            dist/hterm.${{ steps.version.outputs.version }}.linux-arm64.incr.zip
+            dist/hterm-linux-arm64-${{ steps.version.outputs.version }}-incr-from-${{ env.INCR_BASE_VERSION }}.zip
             dist.files.md5.txt
 
   publish-release:
@@ -340,7 +340,7 @@ jobs:
             exit 1
           fi
           assets=("${win_assets[@]}" "${linux_assets[@]}")
-          incr_zip="release-files/hterm.${VERSION}.linux-arm64.incr.zip"
+          incr_zip="release-files/hterm-linux-arm64-${VERSION}-incr-from-${INCR_BASE_VERSION}.zip"
           if [ -f "$incr_zip" ]; then
             assets+=("$incr_zip")
           else

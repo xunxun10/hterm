@@ -295,10 +295,14 @@ function cmd_incr() {
     Info "删除的文件:\n$deleted_rel"
   fi
 
-  local incr_zip="dist/hterm.$version.$platform_suffix.incr.zip"
+  local base_suffix=""
+  if [ -n "${INCR_BASE_VERSION:-}" ] && [ "${INCR_BASE_VERSION}" != "$version" ]; then
+    base_suffix="-from-${INCR_BASE_VERSION}"
+  fi
+  local incr_zip="dist/hterm-$platform_suffix-$version-incr${base_suffix}.zip"
 
   # 清理所有历史增量包及解包目录（用通配符，兼容版本号/平台后缀变化导致的残留）
-  rm -rf "$incr_dir" dist/hterm.*.incr.zip && mkdir -p "$incr_dir"
+  rm -rf "$incr_dir" dist/hterm[-.]*incr*.zip && mkdir -p "$incr_dir"
   CheckOption "创建增量目录失败"
 
   while IFS= read -r file; do
@@ -335,7 +339,7 @@ function cmd_incr() {
 function cmd_clean() {
   local t_start=$(date +%s)
   local dist="$S_DIR/dist"
-  rm -rf "$dist/win-unpacked" "$dist/linux-arm64-unpacked" "$dist/incr" "$dist/hterm-win32-x64-"* "$dist/hterm-linux-arm64-"* "$dist/hterm."*.incr.zip "$dist/.icon-ico" 2>/dev/null || true
+  rm -rf "$dist/win-unpacked" "$dist/linux-arm64-unpacked" "$dist/incr" "$dist/hterm-win32-x64-"* "$dist/hterm-linux-arm64-"* "$dist/hterm"[-.]*incr*.zip "$dist/.icon-ico" 2>/dev/null || true
   Info "已清理 dist 下的构建目录与压缩包"
   _elapsed $t_start
 }
@@ -347,6 +351,74 @@ function cmd_test() {
   local rc=$?
   _elapsed $t_start
   return $rc
+}
+
+function cmd_push() {
+  local t_start=$(date +%s)
+
+  local branch
+  branch=$(git rev-parse --abbrev-ref HEAD)
+  CheckOption "获取当前分支失败"
+  if [ "$branch" = "HEAD" ]; then
+    Error "当前处于 detached HEAD 状态，请先切换到分支后再推送"
+    exit 1
+  fi
+  Info "当前分支: $branch"
+
+  git fetch origin "$branch"
+  CheckOption "git fetch 失败"
+
+  local ahead
+  if ! ahead=$(git rev-list --count '@{u}..HEAD' 2>/dev/null); then
+    Error "没有上游分支，请先设置 upstream"
+    exit 1
+  fi
+
+  if [ "$ahead" -eq 0 ]; then
+    Info "没有需要推送的提交"
+    _elapsed $t_start
+    return
+  fi
+
+  if [ "$ahead" -eq 1 ]; then
+    Info "仅 1 个提交，直接推送..."
+    git push origin "$branch"
+    CheckOption "git push 失败"
+    Info "推送成功"
+    _elapsed $t_start
+    return
+  fi
+
+  local messages
+  messages=$(git log --reverse --format="- %s" '@{u}..HEAD' | awk '!seen[$0]++')
+
+  echo ""
+  echo "以下 $ahead 个提交将被 squash 为 1 个提交："
+  echo "$messages"
+  echo ""
+  read -p "是否继续? (y/N): " confirm
+  if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
+    Info "已取消"
+    _elapsed $t_start
+    return
+  fi
+
+  Info "本地领先远程 ${ahead} 个提交，开始 squash..."
+
+  git reset --soft "HEAD~$ahead"
+  CheckOption "git reset 失败"
+
+  local msg
+  msg=$(echo "$messages"; echo "")
+  git commit -e -m "$msg"
+  CheckOption "git commit 失败"
+
+  Info "Squash 完成，开始推送..."
+  git push --force-with-lease origin "$branch"
+  CheckOption "git push 失败"
+
+  Info "推送成功"
+  _elapsed $t_start
 }
 
 function cmd_release() {
@@ -460,6 +532,7 @@ Commands:
   icon        从 res/icon.svg 重新生成 PNG/ICO 图标
   new         末位版本号 +1，并在 change_log.txt 追加记录
   new major   中间位版本号 +1、末位归零
+  push        将本地多个 commit squash 后推送到远程
   release     校验工作区、上游同步与 change_log 后创建并推送版本 tag，触发 GitHub Actions 构建并发布 Release
   clean       清理 dist 下的构建目录与压缩包
   help        显示本帮助
@@ -479,6 +552,7 @@ case "${1:-help}" in
   test) cmd_test ;;
   icon) cmd_icon ;;
   new) shift; cmd_new "${1:-}" ;;
+  push) cmd_push ;;
   release) cmd_release ;;
   clean) cmd_clean ;;
   help|-h|--help) show_help ;;
