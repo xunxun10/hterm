@@ -156,6 +156,8 @@ select.input option { background: #101c31; color: var(--text); }
 .form-grid { display: grid; gap: 12px; min-width: 0; }
 .form-grid.two { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .form-grid.host-grid { grid-template-columns: calc((100% - 12px) / 2) minmax(0, 1fr) 96px; margin-bottom: 10px; }
+.form-grid.jump-row { grid-template-columns: minmax(0, 1fr); margin-bottom: 10px; }
+.form-grid.jump-row .field { margin-bottom: 0; }
 .form-grid.auth-row { align-items: start; }
 .form-grid.auth-row.single-col { grid-template-columns: minmax(0, 1fr); }
 .conn-name-row { margin-top: 12px; }

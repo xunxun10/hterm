@@ -676,6 +676,10 @@ class Vault {
     if (visited.has(connection.id)) return false;
     visited.add(connection.id);
     if (connection.inVault) return true;
+    if (connection.jumpConnectionId && this.normalPayload) {
+      var jump = this.normalPayload.connections.find(function (c) { return c.id === connection.jumpConnectionId; });
+      if (jump && this._requiresVault(jump, visited)) return true;
+    }
     if ((connection.authType || 'password') === 'password' && connection.passwordFrom && this.normalPayload) {
       var source = this.normalPayload.connections.find(function (c) { return c.id === connection.passwordFrom; });
       return source ? this._requiresVault(source, visited) : false;
@@ -752,6 +756,9 @@ class Vault {
       hasPassphrase: typeof secret.passphrase === 'string' && secret.passphrase.length > 0,
       passwordFrom: c.passwordFrom || '',
       inVault: !!c.inVault,
+      jumpConnectionId: c.jumpConnectionId || '',
+      x11Forward: !!c.x11Forward,
+      x11Display: c.x11Display || '',
       requiresVault: this._requiresVault(c),
       createdAt: c.createdAt || '',
       updatedAt: c.updatedAt || ''
@@ -787,6 +794,12 @@ class Vault {
     var id = prev.id || (typeof input.id === 'string' && input.id ? input.id : crypto.randomUUID());
     var passwordFrom = authType === 'password' ? str(input.passwordFrom, prev.passwordFrom || '') : '';
     if (passwordFrom === id) throw new AppError('INVALID_PROFILE', '密码来源不能是连接自身');
+    var jumpConnectionId = protocol === 'ssh' ? str(input.jumpConnectionId, prev.jumpConnectionId || '') : '';
+    if (jumpConnectionId === id) throw new AppError('INVALID_PROFILE', '跳板机不能是连接自身');
+    var x11Forward = protocol === 'ssh' ? (input.x11Forward === undefined ? !!prev.x11Forward : !!input.x11Forward) : false;
+    var x11Display = protocol === 'ssh' ? str(input.x11Display, prev.x11Display || '') : '';
+    if (x11Display && /[\s\u0000-\u001f\u007f]/.test(x11Display)) throw new AppError('INVALID_PROFILE', '本地 X 显示地址不能包含空白或控制字符');
+    if (x11Display.length > 255) throw new AppError('INVALID_PROFILE', '本地 X 显示地址过长');
     var inVault = input.inVault === undefined ? !!prev.inVault : !!input.inVault;
     return {
       id: id,
@@ -803,6 +816,9 @@ class Vault {
       rememberPassword: input.rememberPassword === undefined ? (prev.rememberPassword !== false) : !!input.rememberPassword,
       rememberPassphrase: input.rememberPassphrase === undefined ? (prev.rememberPassphrase !== false) : !!input.rememberPassphrase,
       passwordFrom: passwordFrom,
+      jumpConnectionId: jumpConnectionId,
+      x11Forward: x11Forward,
+      x11Display: x11Display,
       inVault: inVault,
       createdAt: prev.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString()
@@ -848,6 +864,26 @@ class Vault {
       if (!ref) throw new AppError('INVALID_PROFILE', '共用密码的来源连接必须使用“用户名@主机”格式，且用户名和主机不能为空或包含 @');
       if (refCounts[ref] > 1) throw new AppError('INVALID_PROFILE', '共用密码的来源“' + ref + '”不唯一，请调整用户名或主机');
     }, this);
+  }
+
+  /** 校验所有连接的跳板机引用：来源必须为 SSH 连接、不能指向自身且不得形成循环 */
+  _validateJumpRefs(connections) {
+    var byId = {};
+    (connections || []).forEach(function (c) { byId[c.id] = c; });
+    (connections || []).forEach(function (c) {
+      var seen = {};
+      var cur = c;
+      while (cur && cur.jumpConnectionId) {
+        if (seen[cur.id]) throw new AppError('INVALID_PROFILE', '跳板机配置存在循环引用');
+        seen[cur.id] = true;
+        var jumpId = cur.jumpConnectionId;
+        if (jumpId === cur.id) throw new AppError('INVALID_PROFILE', '跳板机不能是连接自身');
+        var src = byId[jumpId];
+        if (!src) throw new AppError('INVALID_PROFILE', '跳板机连接不存在');
+        if ((src.protocol || 'ssh') !== 'ssh') throw new AppError('INVALID_PROFILE', '跳板机必须是 SSH 连接');
+        cur = src;
+      }
+    });
   }
 
   /**
@@ -922,6 +958,7 @@ class Vault {
       nextConnections = this.normalPayload.connections.concat([profile]);
     }
     this._validateShareRefs(nextConnections);
+    this._validateJumpRefs(nextConnections);
     if (idx >= 0) this.normalPayload.connections[idx] = profile;
     else this.normalPayload.connections.push(profile);
 
@@ -956,6 +993,7 @@ class Vault {
     var anyVault = profiles.some(function (p) { return !!p.inVault; });
     if (anyVault) this._requireVaultUnlocked();
     this._validateShareRefs(this.normalPayload.connections.concat(profiles));
+    this._validateJumpRefs(this.normalPayload.connections.concat(profiles));
     var secrets = profiles.map(function (profile) {
       var secret = {};
       if (profile.authType === 'password') {
@@ -1027,9 +1065,10 @@ class Vault {
         delete this.normalPayload.secrets[id];
       }
     }, this);
-    // 解除指向被删除连接的密码共用，避免留下失效引用
+    // 解除指向被删除连接的密码共用与跳板机引用，避免留下失效引用
     this.normalPayload.connections.forEach(function (c) {
       if (c.passwordFrom && del[c.passwordFrom]) c.passwordFrom = '';
+      if (c.jumpConnectionId && del[c.jumpConnectionId]) c.jumpConnectionId = '';
     });
     this._writeFile();
     return { deleted: targets.length, ids: targets };
@@ -1212,7 +1251,7 @@ class Vault {
       counts.deleted = plan.deleteIds.length;
     }
 
-    // 清理失效的共用引用（被删除的来源、非密码认证或来源不存在）
+    // 清理失效的共用引用与跳板机引用（被删除的来源、类型不符或来源不存在）
     var finalById = {};
     connections.forEach(function (c) { finalById[c.id] = c; });
     connections.forEach(function (c) {
@@ -1220,8 +1259,14 @@ class Vault {
       var src = finalById[c.passwordFrom];
       if (!src || src.id === c.id || src.authType !== 'password') c.passwordFrom = '';
     });
+    connections.forEach(function (c) {
+      if (!c.jumpConnectionId) return;
+      var jump = finalById[c.jumpConnectionId];
+      if (!jump || jump.id === c.id || (jump.protocol || 'ssh') !== 'ssh') c.jumpConnectionId = '';
+    });
     try {
       this._validateShareRefs(connections);
+      this._validateJumpRefs(connections);
     } catch (e) {
       if (e instanceof AppError) throw new AppError('BATCH_INVALID', e.message, { errors: [e.message] });
       throw e;

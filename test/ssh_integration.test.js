@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const net = require('net');
 const crypto = require('crypto');
 const { MockSshServer, HOME } = require('./helpers/mock_ssh_server');
 const { KnownHosts } = require('../module/known_hosts');
@@ -40,24 +41,26 @@ function makeHub() {
   return { emit: emit, waitFor: waitFor, events: events };
 }
 
-async function setup(password) {
+async function setup(password, options) {
+  options = options || {};
   var server = new MockSshServer();
   await server.start();
   var dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hterm-it-'));
   var knownHosts = new KnownHosts(path.join(dir, 'known_hosts'));
   var hub = makeHub();
+  var profile = Object.assign({
+    id: 'c1', name: 'mock', host: '127.0.0.1', port: server.port, username: 'tester',
+    authType: 'password', privateKeyPath: '', agent: '', rememberPassword: true, rememberPassphrase: true
+  }, options.profile || {});
   var vault = {
-    profile: {
-      id: 'c1', name: 'mock', host: '127.0.0.1', port: server.port, username: 'tester',
-      authType: 'password', privateKeyPath: '', agent: '', rememberPassword: true, rememberPassphrase: true
-    },
+    profile: profile,
     secret: { password: password === undefined ? 'secret' : password },
     getConnectionForConnect: function (id) {
       if (id !== 'c1') throw new Error('no such connection');
       return { profile: Object.assign({}, this.profile), secret: Object.assign({}, this.secret) };
     }
   };
-  var sessions = new SshSessionManager({ vault: vault, knownHosts: knownHosts, emit: hub.emit });
+  var sessions = new SshSessionManager({ vault: vault, knownHosts: knownHosts, emit: hub.emit, x11: options.x11 || null });
   var queue = new TransferQueue({ sessions: sessions, emit: hub.emit });
   async function trust() {
     // 先触发一次连接，取得真实主机密钥信息
@@ -701,5 +704,442 @@ test('SSH: 通过远程进程状态自动识别嵌套目标（支持脚本/配�
     try { env.sessions.disconnectAll(); } catch (e) {}
     try { await serverB.close(); } catch (e) {}
     await env.cleanup();
+  }
+});
+
+function waitForCondition(check, timeoutMs) {
+  return new Promise(function (resolve, reject) {
+    var started = Date.now();
+    (function tick() {
+      var ok = false;
+      try { ok = !!check(); } catch (e) {}
+      if (ok) return resolve();
+      if (Date.now() - started > (timeoutMs || 2000)) return reject(new Error('等待条件超时'));
+      setTimeout(tick, 20);
+    })();
+  });
+}
+
+function pad4(n) { return (n + 3) & ~3; }
+
+function buildX11Setup(order, authName, authData, extra) {
+  var little = order !== 'B';
+  var name = Buffer.from(authName || '', 'latin1');
+  var data = Buffer.isBuffer(authData) ? authData : Buffer.from(authData || '');
+  var rest = Buffer.isBuffer(extra) ? extra : Buffer.from(extra || '');
+  var out = Buffer.alloc(12 + pad4(name.length) + pad4(data.length) + rest.length);
+  out[0] = little ? 0x6c : 0x42;
+  if (little) {
+    out.writeUInt16LE(11, 2);
+    out.writeUInt16LE(0, 4);
+    out.writeUInt16LE(name.length, 6);
+    out.writeUInt16LE(data.length, 8);
+    name.copy(out, 12);
+    data.copy(out, 12 + pad4(name.length));
+  } else {
+    out.writeUInt16BE(11, 2);
+    out.writeUInt16BE(0, 4);
+    out.writeUInt16BE(name.length, 6);
+    out.writeUInt16BE(data.length, 8);
+    name.copy(out, 12);
+    data.copy(out, 12 + pad4(name.length));
+  }
+  rest.copy(out, 12 + pad4(name.length) + pad4(data.length));
+  return out;
+}
+
+function parseX11Setup(buf) {
+  var little = buf[0] === 0x6c;
+  var nameLen = little ? buf.readUInt16LE(6) : buf.readUInt16BE(6);
+  var dataLen = little ? buf.readUInt16LE(8) : buf.readUInt16BE(8);
+  var total = 12 + pad4(nameLen) + pad4(dataLen);
+  return {
+    name: buf.subarray(12, 12 + nameLen).toString('latin1'),
+    data: Buffer.from(buf.subarray(12 + pad4(nameLen), 12 + pad4(nameLen) + dataLen)),
+    total: total,
+    rest: Buffer.from(buf.subarray(total))
+  };
+}
+
+function xauthEntry(family, address, number, name, data) {
+  function u16(n) { var b = Buffer.alloc(2); b.writeUInt16BE(n, 0); return b; }
+  function str(v) { var b = Buffer.from(v); return Buffer.concat([u16(b.length), b]); }
+  return Buffer.concat([u16(family), str(address), str(number), str(name), str(data)]);
+}
+
+test('SSH: 保存的跳板机配置经 forwardOut 连接目标，支持 SFTP、复用与逐跳凭据', async function () {
+  var jumpServer = new MockSshServer();
+  var targetServer = new MockSshServer();
+  await jumpServer.start();
+  await targetServer.start();
+  fs.writeFileSync(path.join(targetServer.home, 'via-jump.txt'), 'reached through jump\n');
+  var dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hterm-jump-it-'));
+  var knownHosts = new KnownHosts(path.join(dir, 'known_hosts'));
+  var hub = makeHub();
+  var profiles = {
+    jump: {
+      id: 'jump', name: 'bastion', protocol: 'ssh', host: '127.0.0.1', port: jumpServer.port,
+      username: 'tester', authType: 'password', rememberPassword: true, rememberPassphrase: true
+    },
+    target: {
+      id: 'target', name: 'app', protocol: 'ssh', host: '127.0.0.1', port: targetServer.port,
+      username: 'tester', authType: 'password', rememberPassword: true, rememberPassphrase: true,
+      jumpConnectionId: 'jump'
+    }
+  };
+  var secrets = { jump: { password: 'secret' }, target: { password: 'secret' } };
+  var vault = {
+    getConnectionForConnect: function (id) {
+      if (!profiles[id]) throw new Error('unknown connection ' + id);
+      return { profile: Object.assign({}, profiles[id]), secret: Object.assign({}, secrets[id] || {}) };
+    }
+  };
+  var sessions = new SshSessionManager({ vault: vault, knownHosts: knownHosts, emit: hub.emit });
+  try {
+    // 第一次连接先遇到跳板机的主机密钥，信任后继续时才遇到目标主机密钥
+    var jumpKey = null;
+    await assert.rejects(sessions.openTerm({ connectionId: 'target' }), function (e) {
+      assert.equal(e.code, 'HOST_KEY_UNKNOWN');
+      assert.equal(e.details.port, jumpServer.port);
+      jumpKey = { keyType: e.details.keyType, blob: e.details.blob };
+      return true;
+    });
+    knownHosts.trust('127.0.0.1', jumpServer.port, jumpKey, false);
+    var targetKey = null;
+    await assert.rejects(sessions.openTerm({ connectionId: 'target' }), function (e) {
+      assert.equal(e.code, 'HOST_KEY_UNKNOWN');
+      assert.equal(e.details.port, targetServer.port);
+      targetKey = { keyType: e.details.keyType, blob: e.details.blob };
+      return true;
+    });
+    knownHosts.trust('127.0.0.1', targetServer.port, targetKey, false);
+    await waitForCondition(function () { return sessions.sessions.size === 0; }, 2000);
+
+    var term = await sessions.openTerm({ connectionId: 'target', cols: 80, rows: 24 });
+    await hub.waitFor('term:data', function (d) { return d.termId === term.termId && /welcome to mock ssh/.test(d.data); });
+    assert.equal(jumpServer.shells.length, 0, '跳板机只负责转发，不应打开交互 Shell');
+    assert.equal(targetServer.shells.length, 1);
+    assert.ok(jumpServer.tcpipForwards >= 1);
+    var targetSession = sessions.sessions.get(term.sessionId);
+    assert.equal(targetSession.connectionId, 'target');
+    assert.ok(targetSession.parentHold && targetSession.parentHold.session.connectionId === 'jump');
+
+    // 同一终端会话的 SFTP 复用目标会话，目录内容来自经跳板机到达的目标主机
+    var sftp = await sessions.openSftp({ connectionId: 'target', sessionId: term.sessionId });
+    assert.equal(sftp.sessionId, term.sessionId);
+    var listed = await sftpOps.list(sessions.getSftp(sftp.sftpId).sftp, HOME);
+    assert.ok(listed.entries.some(function (e) { return e.name === 'via-jump.txt'; }));
+
+    // 第二个目标标签复用同一个已就绪的跳板机会话
+    var term2 = await sessions.openTerm({ connectionId: 'target' });
+    await hub.waitFor('term:data', function (d) { return d.termId === term2.termId && /welcome to mock ssh/.test(d.data); });
+    var sessionValues = Array.from(sessions.sessions.values());
+    assert.equal(sessionValues.filter(function (s) { return s.connectionId === 'jump'; }).length, 1);
+    assert.equal(sessionValues.filter(function (s) { return s.connectionId === 'target'; }).length, 2);
+    assert.equal(jumpServer.clients.size, 1, '跳板机服务器只应有一条 SSH 连接');
+
+    var sftpClosed = hub.waitFor('sftp:closed', function (d) { return d.sftpId === sftp.sftpId; });
+    sessions.closeSftp(sftp.sftpId);
+    await sftpClosed;
+    var exits = [
+      hub.waitFor('term:exit', function (d) { return d.termId === term.termId; }),
+      hub.waitFor('term:exit', function (d) { return d.termId === term2.termId; })
+    ];
+    sessions.closeTerm(term.termId);
+    sessions.closeTerm(term2.termId);
+    await Promise.all(exits);
+    await waitForCondition(function () { return sessions.sessions.size === 0; }, 3000);
+    assert.equal(sessions.sessions.size, 0, '关闭全部目标会话后跳板机会话应自动回收');
+
+    // 跳板机与目标都未保存密码时：先提示跳板机凭据，再提示目标凭据，逐跳一次性密码生效
+    profiles.jump.rememberPassword = false;
+    profiles.target.rememberPassword = false;
+    secrets.jump = {};
+    secrets.target = {};
+    await assert.rejects(sessions.openTerm({ connectionId: 'target' }), function (e) {
+      assert.equal(e.code, 'AUTH_REQUIRED');
+      assert.equal(e.details.connectionId, 'jump');
+      assert.equal(e.details.kind, 'password');
+      assert.equal(e.details.port, jumpServer.port);
+      return true;
+    });
+    await assert.rejects(sessions.openTerm({
+      connectionId: 'target', secret: { byConnection: { jump: { password: 'secret' } } }
+    }), function (e) {
+      assert.equal(e.code, 'AUTH_REQUIRED');
+      assert.equal(e.details.connectionId, 'target');
+      assert.equal(e.details.port, targetServer.port);
+      return true;
+    });
+    await waitForCondition(function () { return sessions.sessions.size === 0; }, 2000);
+    var authTerm = await sessions.openTerm({
+      connectionId: 'target',
+      secret: { byConnection: { jump: { password: 'secret' }, target: { password: 'secret' } } }
+    });
+    await hub.waitFor('term:data', function (d) { return d.termId === authTerm.termId && /welcome to mock ssh/.test(d.data); });
+    var authExit = hub.waitFor('term:exit', function (d) { return d.termId === authTerm.termId; });
+    sessions.closeTerm(authTerm.termId);
+    await authExit;
+    await waitForCondition(function () { return sessions.sessions.size === 0; }, 3000);
+  } finally {
+    try { sessions.disconnectAll(); } catch (e) {}
+    try { await jumpServer.close(); } catch (e) {}
+    try { await targetServer.close(); } catch (e) {}
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
+  }
+});
+
+test('SSH: 多级跳板机链按顺序建立并在关闭后逐级回收', async function () {
+  var serverA = new MockSshServer();
+  var serverB = new MockSshServer();
+  var serverC = new MockSshServer();
+  await serverA.start();
+  await serverB.start();
+  await serverC.start();
+  fs.writeFileSync(path.join(serverC.home, 'multi-hop.txt'), 'via two jumps\n');
+  var dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hterm-jump-chain-'));
+  var knownHosts = new KnownHosts(path.join(dir, 'known_hosts'));
+  var hub = makeHub();
+  var profiles = {
+    a: { id: 'a', name: 'hop-a', protocol: 'ssh', host: '127.0.0.1', port: serverA.port, username: 'tester', authType: 'password', rememberPassword: true, rememberPassphrase: true },
+    b: { id: 'b', name: 'hop-b', protocol: 'ssh', host: '127.0.0.1', port: serverB.port, username: 'tester', authType: 'password', rememberPassword: true, rememberPassphrase: true, jumpConnectionId: 'a' },
+    c: { id: 'c', name: 'target-c', protocol: 'ssh', host: '127.0.0.1', port: serverC.port, username: 'tester', authType: 'password', rememberPassword: true, rememberPassphrase: true, jumpConnectionId: 'b' }
+  };
+  var vault = {
+    getConnectionForConnect: function (id) {
+      return { profile: Object.assign({}, profiles[id]), secret: { password: 'secret' } };
+    }
+  };
+  var sessions = new SshSessionManager({ vault: vault, knownHosts: knownHosts, emit: hub.emit });
+  try {
+    // 逐跳首次信任 A、B、C 的主机密钥
+    var seenPorts = [];
+    for (var attempt = 0; attempt < 3; attempt++) {
+      await assert.rejects(sessions.openTerm({ connectionId: 'c' }), function (e) {
+        assert.equal(e.code, 'HOST_KEY_UNKNOWN');
+        seenPorts.push(e.details.port);
+        knownHosts.trust('127.0.0.1', e.details.port, { keyType: e.details.keyType, blob: e.details.blob }, false);
+        return true;
+      });
+    }
+    assert.deepEqual(seenPorts, [serverA.port, serverB.port, serverC.port]);
+    await waitForCondition(function () { return sessions.sessions.size === 0; }, 2000);
+
+    var term = await sessions.openTerm({ connectionId: 'c', cols: 80, rows: 24 });
+    await hub.waitFor('term:data', function (d) { return d.termId === term.termId && /welcome to mock ssh/.test(d.data); });
+    assert.equal(serverA.shells.length, 0);
+    assert.equal(serverB.shells.length, 0);
+    assert.equal(serverC.shells.length, 1);
+    assert.ok(serverA.tcpipForwards >= 1 && serverB.tcpipForwards >= 1);
+    var chain = Array.from(sessions.sessions.values());
+    assert.equal(chain.length, 3);
+    var targetSession = chain.find(function (s) { return s.connectionId === 'c'; });
+    var midSession = chain.find(function (s) { return s.connectionId === 'b'; });
+    var topSession = chain.find(function (s) { return s.connectionId === 'a'; });
+    assert.ok(targetSession && midSession && topSession);
+    assert.equal(targetSession.parentHold.session.id, midSession.id);
+    assert.equal(midSession.parentHold.session.id, topSession.id);
+
+    // 第二个目标标签复用整条跳板机链，只新增目标会话
+    var term2 = await sessions.openTerm({ connectionId: 'c' });
+    await hub.waitFor('term:data', function (d) { return d.termId === term2.termId && /welcome to mock ssh/.test(d.data); });
+    assert.equal(sessions.sessions.size, 4);
+    assert.equal(serverA.clients.size, 1);
+    assert.equal(serverB.clients.size, 1);
+    assert.equal(serverC.clients.size, 2);
+
+    var exits = [
+      hub.waitFor('term:exit', function (d) { return d.termId === term.termId; }),
+      hub.waitFor('term:exit', function (d) { return d.termId === term2.termId; })
+    ];
+    sessions.closeTerm(term.termId);
+    sessions.closeTerm(term2.termId);
+    await Promise.all(exits);
+    await waitForCondition(function () { return sessions.sessions.size === 0; }, 3000);
+    assert.equal(sessions.sessions.size, 0);
+  } finally {
+    try { sessions.disconnectAll(); } catch (e) {}
+    try { await serverA.close(); } catch (e) {}
+    try { await serverB.close(); } catch (e) {}
+    try { await serverC.close(); } catch (e) {}
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
+  }
+});
+
+test('SSH: 启用 X11 转发时发送 x11-req 并将 x11 通道转接本机 X 服务器', async function () {
+  var localCookie = Buffer.from('00112233445566778899aabbccddeeff', 'hex');
+  var fakeCookie = Buffer.alloc(16, 0x66);
+  var receivedSetup = null;
+  var localServer = net.createServer(function (sock) {
+    var chunks = [];
+    sock.on('data', function (chunk) {
+      chunks.push(chunk);
+      if (receivedSetup) return;
+      var all = Buffer.concat(chunks);
+      if (all.length < 12) return;
+      var parsed = parseX11Setup(all);
+      if (all.length < parsed.total) return;
+      receivedSetup = parsed;
+      sock.write(Buffer.from('X11-REPLY'));
+    });
+  });
+  await new Promise(function (resolve, reject) {
+    localServer.once('error', reject);
+    localServer.listen(0, '127.0.0.1', resolve);
+  });
+  var localPort = localServer.address().port;
+  var displayNum = localPort - 6000;
+  var dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hterm-x11-it-'));
+  var authFile = path.join(dir, 'Xauthority');
+  fs.writeFileSync(authFile, xauthEntry(256, 'testhost', String(displayNum), 'MIT-MAGIC-COOKIE-1', localCookie));
+  var env = await setup(undefined, {
+    profile: { x11Forward: true, x11Display: '127.0.0.1:' + displayNum },
+    x11: { authFile: authFile, platform: 'win32', env: {}, homedir: dir, timeoutMs: 1500 }
+  });
+  try {
+    await env.trust();
+    var opened = await env.sessions.openTerm({ connectionId: 'c1', cols: 80, rows: 24 });
+    await env.hub.waitFor('term:data', function (d) { return d.termId === opened.termId && /welcome to mock ssh/.test(d.data); });
+    assert.equal(env.server.x11Requests.length, 1);
+    assert.equal(env.server.x11Requests[0].protocol, 'MIT-MAGIC-COOKIE-1');
+    assert.equal(env.server.x11Requests[0].screen, 0);
+    assert.equal(env.server.x11Requests[0].single, false);
+
+    var serverClient = Array.from(env.server.clients)[0];
+    var channel = await new Promise(function (resolve, reject) {
+      serverClient.x11('127.0.0.1', 45678, function (err, stream) {
+        if (err) reject(err); else resolve(stream);
+      });
+    });
+    var reply = [];
+    channel.on('data', function (chunk) { reply.push(chunk); });
+    var setupPacket = buildX11Setup('l', 'MIT-MAGIC-COOKIE-1', fakeCookie, Buffer.from('PAYLOAD'));
+    channel.write(setupPacket.subarray(0, 7));
+    channel.write(setupPacket.subarray(7));
+    await waitForCondition(function () {
+      return receivedSetup && Buffer.concat(reply).toString() === 'X11-REPLY';
+    }, 4000);
+    assert.equal(receivedSetup.name, 'MIT-MAGIC-COOKIE-1');
+    assert.equal(receivedSetup.data.equals(localCookie), true, '应使用本机 Xauthority cookie 连接本机 X 服务器');
+    assert.equal(receivedSetup.data.equals(fakeCookie), false);
+    assert.deepEqual(receivedSetup.rest, Buffer.from('PAYLOAD'));
+    channel.destroy();
+
+    var exitP = env.hub.waitFor('term:exit', function (d) { return d.termId === opened.termId; });
+    env.sessions.closeTerm(opened.termId);
+    await exitP;
+  } finally {
+    try { env.sessions.disconnectAll(); } catch (e) {}
+    await env.cleanup();
+    try { await new Promise(function (resolve) { localServer.close(resolve); }); } catch (e) {}
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
+  }
+});
+
+test('SSH: 远端拒绝 X11 转发请求时提示并回退到普通终端', async function () {
+  var server = new MockSshServer({ rejectX11: true });
+  await server.start();
+  var dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hterm-x11-reject-'));
+  var knownHosts = new KnownHosts(path.join(dir, 'known_hosts'));
+  var hub = makeHub();
+  var profile = {
+    id: 'c1', name: 'mock', protocol: 'ssh', host: '127.0.0.1', port: server.port, username: 'tester',
+    authType: 'password', rememberPassword: true, rememberPassphrase: true,
+    x11Forward: true, x11Display: ':0'
+  };
+  var vault = {
+    getConnectionForConnect: function () { return { profile: Object.assign({}, profile), secret: { password: 'secret' } }; }
+  };
+  var sessions = new SshSessionManager({ vault: vault, knownHosts: knownHosts, emit: hub.emit });
+  try {
+    // 信任主机密钥
+    try { await sessions.openTerm({ connectionId: 'c1' }); } catch (e) {
+      assert.equal(e.code, 'HOST_KEY_UNKNOWN');
+      knownHosts.trust('127.0.0.1', server.port, { keyType: e.details.keyType, blob: e.details.blob }, false);
+    }
+    var opened = await sessions.openTerm({ connectionId: 'c1', cols: 80, rows: 24 });
+    var data = await hub.waitFor('term:data', function (d) { return d.termId === opened.termId && /welcome to mock ssh/.test(d.data); });
+    assert.match(data.data, /welcome/);
+    var notice = await hub.waitFor('ssh:x11', function (p) { return p.state === 'unavailable'; }, 3000);
+    assert.match(notice.message, /拒绝了 X11 转发请求/);
+    assert.equal(server.x11Requests.length, 1);
+    assert.equal(server.shells.length, 1, '回退后只应打开一个普通 Shell');
+    var exitP = hub.waitFor('term:exit', function (d) { return d.termId === opened.termId; });
+    sessions.closeTerm(opened.termId);
+    await exitP;
+  } finally {
+    try { sessions.disconnectAll(); } catch (e) {}
+    await server.close();
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
+  }
+});
+
+test('SSH: 内置 X 服务器不可用时按系统 DISPLAY 回退，不调用管理器', async function () {
+  var localCookie = Buffer.from('102132435465768798a9bacbdcedfe0f', 'hex');
+  var fakeCookie = Buffer.alloc(16, 0x77);
+  var receivedSetup = null;
+  var localServer = net.createServer(function (sock) {
+    var chunks = [];
+    sock.on('data', function (chunk) {
+      chunks.push(chunk);
+      if (receivedSetup) return;
+      var all = Buffer.concat(chunks);
+      if (all.length < 12) return;
+      var parsed = parseX11Setup(all);
+      if (all.length < parsed.total) return;
+      receivedSetup = parsed;
+      sock.write(Buffer.from('FALLBACK-OK'));
+    });
+  });
+  await new Promise(function (resolve, reject) {
+    localServer.once('error', reject);
+    localServer.listen(0, '127.0.0.1', resolve);
+  });
+  var localPort = localServer.address().port;
+  var displayNum = localPort - 6000;
+  var dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hterm-x11-fallback-'));
+  var authFile = path.join(dir, 'Xauthority');
+  fs.writeFileSync(authFile, xauthEntry(0, Buffer.from([127, 0, 0, 1]), String(displayNum), 'MIT-MAGIC-COOKIE-1', localCookie));
+  var managerCalls = 0;
+  var manager = {
+    supportsManaged: function () { return true; },
+    isAvailable: function () { return false; },
+    ensure: function () { managerCalls++; return Promise.reject(new Error('不应调用启动中的管理器')); },
+    release: function () { managerCalls++; }
+  };
+  var env = await setup(undefined, {
+    profile: { x11Forward: true, x11Display: '' },
+    x11: {
+      xserver: manager, authFile: authFile, platform: 'win32',
+      env: { DISPLAY: '127.0.0.1:' + displayNum }, homedir: dir, timeoutMs: 1500
+    }
+  });
+  try {
+    await env.trust();
+    var opened = await env.sessions.openTerm({ connectionId: 'c1', cols: 80, rows: 24 });
+    await env.hub.waitFor('term:data', function (d) { return d.termId === opened.termId && /welcome to mock ssh/.test(d.data); });
+    var serverClient = Array.from(env.server.clients)[0];
+    var channel = await new Promise(function (resolve, reject) {
+      serverClient.x11('127.0.0.1', 45678, function (err, stream) { if (err) reject(err); else resolve(stream); });
+    });
+    var reply = [];
+    channel.on('data', function (chunk) { reply.push(chunk); });
+    var setupPacket = buildX11Setup('l', 'MIT-MAGIC-COOKIE-1', fakeCookie, Buffer.from('PAYLOAD'));
+    channel.write(setupPacket);
+    await waitForCondition(function () {
+      return receivedSetup && Buffer.concat(reply).toString() === 'FALLBACK-OK';
+    }, 3000);
+    assert.equal(receivedSetup.data.equals(localCookie), true);
+    assert.equal(managerCalls, 0, '内置 X 服务器不可用时不应调用管理器');
+    assert.equal(env.server.x11Requests.length, 1);
+    channel.destroy();
+    var exitP = env.hub.waitFor('term:exit', function (d) { return d.termId === opened.termId; });
+    env.sessions.closeTerm(opened.termId);
+    await exitP;
+  } finally {
+    try { env.sessions.disconnectAll(); } catch (e) {}
+    await env.cleanup();
+    try { await new Promise(function (resolve) { localServer.close(resolve); }); } catch (e) {}
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
   }
 });

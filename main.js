@@ -9,6 +9,7 @@ const childProcess = require('child_process');
 const { Vault } = require('./module/vault');
 const { KnownHosts } = require('./module/known_hosts');
 const { SshSessionManager, defaultAgentPath } = require('./module/ssh_session');
+const { XServerManager } = require('./module/xserver');
 const sftpOps = require('./module/sftp_ops');
 const localFs = require('./module/local_fs');
 const hostRange = require('./module/host_range');
@@ -43,6 +44,7 @@ var logDir = '';
 var vault = null;
 var knownHosts = null;
 var sessions = null;
+var xserverManager = null;
 var transfers = null;
 var remoteBridges = null;
 var rdpTrust = null;
@@ -357,7 +359,8 @@ wrap('app:info', async function () {
     electron: process.versions.electron,
     chrome: process.versions.chrome,
     node: process.versions.node,
-    arch: process.arch
+    arch: process.arch,
+    supportsManagedX11: !!(xserverManager && xserverManager.isAvailable())
   };
 });
 
@@ -1215,6 +1218,16 @@ function initBackend() {
   MyLog.info('app starting', { version: app.getVersion(), electron: process.versions.electron, platform: process.platform, arch: process.arch });
   knownHosts = new KnownHosts();
   remoteBridges = new RemoteBridgeManager();
+  xserverManager = new XServerManager({
+    platform: process.platform,
+    resourcesPath: process.resourcesPath,
+    appRoot: __dirname,
+    tempRoot: path.join(localDataDir, 'x11-tmp')
+  });
+  try { xserverManager.cleanStale(); } catch (e) {}
+  process.on('exit', function () {
+    try { if (xserverManager) xserverManager.stopAll(); } catch (err) {}
+  });
   rdpTrust = new RdpTrustStore(path.join(localDataDir, 'rdp_known_hosts.json'));
   vault = new Vault({
     file: path.join(localDataDir, 'vault.json'),
@@ -1227,7 +1240,12 @@ function initBackend() {
       sendEvent('vault:auto-locked', status);
     }
   });
-  sessions = new SshSessionManager({ vault: vault, knownHosts: knownHosts, emit: sendEvent });
+  sessions = new SshSessionManager({
+    vault: vault,
+    knownHosts: knownHosts,
+    emit: sendEvent,
+    x11: { xserver: xserverManager }
+  });
   transfers = new TransferQueue({ sessions: sessions, emit: sendEvent });
   // 延后到下一微任务开始初始化，让窗口创建与页面加载先启动
   vaultReady = Promise.resolve().then(function () {
@@ -1399,4 +1417,5 @@ app.on('before-quit', function (e) {
   cleanupRdpTempFiles();
   try { if (remoteBridges) remoteBridges.closeAll(); } catch (err) {}
   try { if (sessions) sessions.disconnectAll(); } catch (err) {}
+  try { if (xserverManager) xserverManager.stopAll(); } catch (err) {}
 });

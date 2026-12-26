@@ -917,8 +917,11 @@
     this._showOverlay(tab, { spinner: true, title: '正在连接…', detail: tab.connection.username + '@' + tab.connection.host + ':' + tab.connection.port });
     var secret = initialSecret ? Object.assign({}, initialSecret) : null;
     var self = this;
+    var maxAttempts = (this.app && typeof this.app.maxConnectAttempts === 'function')
+      ? this.app.maxConnectAttempts(tab.connection)
+      : 5;
     try {
-      for (var attempt = 0; attempt < 5; attempt++) {
+      for (var attempt = 0; attempt < maxAttempts; attempt++) {
         if (tab.disposed) return;
         this.fitTab(tab);
         var cols = (tab.term && tab.term.cols) || 80;
@@ -938,7 +941,7 @@
           }
           if (patch.retry) continue;
           if (patch.secret) {
-            secret = Object.assign({}, secret || {}, patch.secret);
+            secret = this.app.mergeSecretPatch(secret, patch.secret);
             continue;
           }
           this._fail(tab, e);
@@ -951,7 +954,7 @@
           if (tab.disposed) return;
           if (!patch2) { this._fail(tab, err); return; }
           if (patch2.retry) continue;
-          if (patch2.secret) { secret = Object.assign({}, secret || {}, patch2.secret); continue; }
+          if (patch2.secret) { secret = this.app.mergeSecretPatch(secret, patch2.secret); continue; }
           this._fail(tab, err);
           return;
         }

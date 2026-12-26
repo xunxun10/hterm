@@ -959,8 +959,11 @@
     this._showOffline(tab, '正在连接 SFTP…');
     this._renderPane(tab);
     var secret = initialSecret ? Object.assign({}, initialSecret) : null;
+    var maxAttempts = (this.app && typeof this.app.maxConnectAttempts === 'function')
+      ? this.app.maxConnectAttempts(tab.connection)
+      : 5;
     try {
-      for (var attempt = 0; attempt < 5; attempt++) {
+      for (var attempt = 0; attempt < maxAttempts; attempt++) {
         if (tab.disposed) return;
         var res;
         try {
@@ -986,7 +989,7 @@
             return;
           }
           if (patch.retry) continue;
-          if (patch.secret) { secret = Object.assign({}, secret || {}, patch.secret); continue; }
+          if (patch.secret) { secret = this.app.mergeSecretPatch(secret, patch.secret); continue; }
           this._failConnect(tab, res.error.message || '连接失败');
           return;
         }

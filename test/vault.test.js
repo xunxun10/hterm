@@ -599,3 +599,64 @@ test('vault: 共用密码来源必须可表示为唯一的 用户名@主机', as
   var applied = v.applyConnectionBatch(text, {});
   assert.equal(applied.updated, v.listConnections().length);
 });
+
+test('vault: 跳板机引用校验、级联清理与 X11 字段持久化', async function () {
+  var dir = tmpDir();
+  var v = newVault(dir);
+  await v.init();
+  var jump = v.upsertConnection({ name: 'jump', host: '10.0.0.1', username: 'root', authType: 'password' }, { password: 'jp' });
+  var app = v.upsertConnection({
+    name: 'app', host: '10.0.0.2', username: 'root', authType: 'password',
+    jumpConnectionId: jump.id, x11Forward: true, x11Display: '127.0.0.1:0'
+  }, { password: 'ap' });
+  assert.equal(app.jumpConnectionId, jump.id);
+  assert.equal(app.x11Forward, true);
+  assert.equal(app.x11Display, '127.0.0.1:0');
+
+  // 自身、缺失、循环与非 SSH 跳板机均被拒绝
+  assert.throws(function () {
+    v.upsertConnection({ id: app.id, name: 'app', host: '10.0.0.2', username: 'root', authType: 'password', jumpConnectionId: app.id }, {});
+  }, /跳板机不能是连接自身/);
+  assert.throws(function () {
+    v.upsertConnection({ id: jump.id, name: 'jump', host: '10.0.0.1', username: 'root', authType: 'password', jumpConnectionId: app.id }, {});
+  }, /循环引用/);
+  assert.throws(function () {
+    v.upsertConnection({ name: 'x', host: '10.0.0.3', username: 'root', authType: 'password', jumpConnectionId: 'missing' }, {});
+  }, /跳板机连接不存在/);
+  var vnc = v.upsertConnection({ name: 'v', protocol: 'vnc', host: '10.0.0.5', port: 5900, username: 'root', authType: 'password' }, { password: 'v' });
+  assert.throws(function () {
+    v.upsertConnection({ id: app.id, name: 'app', host: '10.0.0.2', username: 'root', authType: 'password', jumpConnectionId: vnc.id }, {});
+  }, /跳板机必须是 SSH 连接/);
+  assert.throws(function () {
+    v.upsertConnection({ id: app.id, name: 'app', host: '10.0.0.2', username: 'root', authType: 'password', x11Display: 'bad display' }, {});
+  }, /不能包含空白/);
+
+  // 非 SSH 连接不保留跳板机与 X11 设置
+  assert.equal(vnc.jumpConnectionId, '');
+  assert.equal(vnc.x11Forward, false);
+  assert.equal(vnc.x11Display, '');
+
+  // 重启后字段保留
+  var v2 = newVault(dir);
+  await v2.init();
+  var restored = v2.listConnections().find(function (c) { return c.id === app.id; });
+  assert.equal(restored.jumpConnectionId, jump.id);
+  assert.equal(restored.x11Forward, true);
+  assert.equal(restored.x11Display, '127.0.0.1:0');
+
+  // 跳板机位于保险箱时，普通连接打开依赖它的连接也需要先解锁保险箱
+  var vaultedJump = v2.upsertConnection({ name: 'vj', host: '10.0.0.6', username: 'root', authType: 'password', inVault: true }, { password: 'vjp' });
+  var dep = v2.upsertConnection({ name: 'dep', host: '10.0.0.7', username: 'root', authType: 'password', jumpConnectionId: vaultedJump.id, inVault: false }, { password: 'dp' });
+  assert.equal(dep.inVault, false);
+  assert.equal(dep.requiresVault, true);
+  await v2.setMasterPassword('', 'master-pass-1');
+  v2.lockVault();
+  assert.throws(function () { v2.getConnectionForConnect(dep.id); }, /保险箱已锁定/);
+  await v2.unlockWithMaster('master-pass-1');
+
+  // 删除跳板机连接会解除依赖连接上的引用，且不再需要保险箱
+  v2.deleteConnection(vaultedJump.id);
+  var after = v2.listConnections().find(function (c) { return c.id === dep.id; });
+  assert.equal(after.jumpConnectionId, '');
+  assert.equal(after.requiresVault, false);
+});

@@ -52,6 +52,9 @@ class MockSshServer {
     this.ptyInfos = [];
     this.commands = [];
     this.execCommands = [];
+    this.x11Requests = [];
+    this.rejectX11 = !!opts.rejectX11;
+    this.tcpipForwards = 0;
     this.execHandler = opts.execHandler || null;
   }
 
@@ -74,6 +77,7 @@ class MockSshServer {
           client.on('tcpip', function (accept, reject, info) {
             var stream;
             try { stream = accept(); } catch (e) { return; }
+            self.tcpipForwards++;
             var destPort = parseInt(info && info.destPort, 10) || 0;
             var destHost = (info && info.destIP) || '127.0.0.1';
             var sock = net.connect(destPort, destHost);
@@ -95,6 +99,14 @@ class MockSshServer {
             var ptyInfo = null;
             session.on('pty', function (accept, reject, info) { ptyInfo = info; self.ptyInfos.push(info); if (accept) accept(); });
             session.on('window-change', function (accept) { if (accept) accept(); });
+            session.on('x11', function (accept, reject, info) {
+              self.x11Requests.push(info || {});
+              if (self.rejectX11) {
+                if (typeof reject === 'function') reject();
+              } else if (typeof accept === 'function') {
+                accept();
+              }
+            });
             session.on('exec', function (accept, reject, info) {
               if (typeof accept !== 'function') return;
               var stream = accept();

@@ -8,9 +8,9 @@
  * - 「密码同」只接受 用户名@主机，实现多个主机共用密码
  */
 
-const COLUMNS = ['id', 'name', 'group', 'host', 'port', 'username', 'authType', 'privateKeyPath', 'agent', 'password', 'passwordFrom', 'inVault'];
+const COLUMNS = ['id', 'name', 'group', 'host', 'port', 'username', 'authType', 'privateKeyPath', 'agent', 'password', 'passwordFrom', 'inVault', 'jumpConnectionId', 'x11Forward', 'x11Display'];
 
-const HEADER_ROW = ['id', '名称', '分组', '主机', '端口', '用户名', '认证方式', '私钥路径', 'Agent路径', '密码', '密码同', '保险箱'];
+const HEADER_ROW = ['id', '名称', '分组', '主机', '端口', '用户名', '认证方式', '私钥路径', 'Agent路径', '密码', '密码同', '保险箱', '跳板机', 'X11转发', 'X11显示'];
 
 const ALIASES = {
   'id': 'id', '编号': 'id',
@@ -24,7 +24,10 @@ const ALIASES = {
   'agent': 'agent', 'agent路径': 'agent', 'agentpath': 'agent',
   'password': 'password', '密码': 'password',
   'passwordfrom': 'passwordFrom', '密码同': 'passwordFrom', '共用密码': 'passwordFrom', 'passwordshare': 'passwordFrom', 'share': 'passwordFrom',
-  'invault': 'inVault', 'vault': 'inVault', '保险箱': 'inVault', '放入保险箱': 'inVault', '保险箱标识': 'inVault'
+  'invault': 'inVault', 'vault': 'inVault', '保险箱': 'inVault', '放入保险箱': 'inVault', '保险箱标识': 'inVault',
+  'jumpconnectionid': 'jumpConnectionId', 'jump': 'jumpConnectionId', '跳板机': 'jumpConnectionId', '跳板机id': 'jumpConnectionId', '跳板': 'jumpConnectionId',
+  'x11forward': 'x11Forward', 'x11forwarding': 'x11Forward', 'x11转发': 'x11Forward', 'x11': 'x11Forward', '启用x11': 'x11Forward',
+  'x11display': 'x11Display', 'x11显示': 'x11Display', 'x11显示地址': 'x11Display', 'x11displayaddress': 'x11Display', '本地x显示': 'x11Display'
 };
 
 const AUTH_MAP = {
@@ -143,7 +146,10 @@ function serialize(connections) {
       c.agent || '',
       '',
       shareRef,
-      c.inVault ? 'Y' : 'N'
+      c.inVault ? 'Y' : 'N',
+      c.jumpConnectionId || '',
+      c.x11Forward ? 'Y' : 'N',
+      c.x11Display || ''
     ];
     lines.push(row.map(function (v) { return escapeField(v, '|'); }).join(' | '));
   });
@@ -234,9 +240,19 @@ function parse(text, existingConnections, opts) {
     var inVaultRaw = hasCol('inVault') ? String(row.inVault || '').trim() : '';
     var parsedInVault = hasCol('inVault') ? parseVaultFlag(inVaultRaw) : undefined;
     var inVault = parsedInVault === undefined ? !!(base && base.inVault) : parsedInVault;
+    var jumpConnectionId = hasCol('jumpConnectionId') ? String(row.jumpConnectionId || '').trim() : ((base && base.jumpConnectionId) || '');
+    var x11ForwardRaw = hasCol('x11Forward') ? String(row.x11Forward || '').trim() : '';
+    var parsedX11Forward = hasCol('x11Forward') ? parseVaultFlag(x11ForwardRaw) : undefined;
+    var x11Forward = parsedX11Forward === undefined ? !!(base && base.x11Forward) : parsedX11Forward;
+    var x11Display = hasCol('x11Display') ? String(row.x11Display || '').trim() : ((base && base.x11Display) || '');
     var lineErrors = [];
 
     var protocol = (base && base.protocol) || 'ssh';
+    if (protocol !== 'ssh') {
+      jumpConnectionId = '';
+      x11Forward = false;
+      x11Display = '';
+    }
     if (!host) lineErrors.push('主机不能为空');
     else if (/[\s\u0000-\u001f]/.test(host)) lineErrors.push('主机地址包含非法字符');
     if (!username && protocol !== 'vnc') lineErrors.push('用户名不能为空');
@@ -250,6 +266,15 @@ function parse(text, existingConnections, opts) {
     if (passwordFromRef && !isShareRef(passwordFromRef)) lineErrors.push('“密码同”只支持“用户名@主机”格式');
     if (passwordFromRef && passwordFromRef === username + '@' + host) lineErrors.push('“密码同”不能指向自身');
     if (parsedInVault === null) lineErrors.push('“保险箱”列只支持填写 Y 或 N');
+    if (parsedX11Forward === null) lineErrors.push('“X11转发”列只支持填写 Y 或 N');
+    if (x11Display && /[\s\u0000-\u001f\u007f]/.test(x11Display)) lineErrors.push('“X11显示”地址不能包含空白或控制字符');
+    if (x11Display.length > 255) lineErrors.push('“X11显示”地址过长');
+    if (jumpConnectionId) {
+      if (jumpConnectionId === id || (base && jumpConnectionId === base.id)) lineErrors.push('跳板机不能是连接自身');
+      var jumpExisting = existingById[jumpConnectionId];
+      if (!jumpExisting) lineErrors.push('跳板机连接不存在：' + jumpConnectionId);
+      else if ((jumpExisting.protocol || 'ssh') !== 'ssh') lineErrors.push('跳板机必须是 SSH 连接：' + jumpConnectionId);
+    }
     if (!name) name = (username ? username + '@' : '') + host;
     if (lineErrors.length) {
       lineErrors.forEach(function (m) { errors.push(errPrefix + m); });
@@ -262,10 +287,12 @@ function parse(text, existingConnections, opts) {
       isNew: !id,
       profile: {
         name: name, group: group, host: host, port: port, username: username,
-        authType: authType, privateKeyPath: privateKeyPath, agent: agent, inVault: !!inVault
+        authType: authType, privateKeyPath: privateKeyPath, agent: agent, inVault: !!inVault,
+        jumpConnectionId: jumpConnectionId, x11Forward: x11Forward, x11Display: x11Display
       },
       passwordRaw: passwordRaw,
       passwordFromRef: passwordFromRef,
+      jumpConnectionId: jumpConnectionId,
       refItemIndex: null,
       refExistingId: ''
     };
@@ -295,6 +322,12 @@ function parse(text, existingConnections, opts) {
   }
   var deletedSet = {};
   deleteIds.forEach(function (id) { deletedSet[id] = true; });
+
+  items.forEach(function (item) {
+    if (item.jumpConnectionId && deletedSet[item.jumpConnectionId]) {
+      errors.push('第 ' + item.line + ' 行：跳板机连接已在本次编辑中被移除：' + item.jumpConnectionId);
+    }
+  });
 
   items.forEach(function (item, idx) {
     if (!item.passwordFromRef) return;

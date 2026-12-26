@@ -48,13 +48,13 @@ test('batch: 文本导出包含表头、不包含明文密码与共用密码来�
   var web = v.upsertConnection({ name: 'web', host: '10.0.0.2', username: 'root', authType: 'password', passwordFrom: base.id }, {});
   var text = v.exportConnectionsText();
   assert.equal(/^#/m.test(text), false, '导出文本不包含重复注释');
-  assert.match(text, /^id \| 名称 \| 分组 \| 主机 \| 端口 \| 用户名 \| 认证方式 \| 私钥路径 \| Agent路径 \| 密码 \| 密码同 \| 保险箱/m);
+  assert.match(text, /^id \| 名称 \| 分组 \| 主机 \| 端口 \| 用户名 \| 认证方式 \| 私钥路径 \| Agent路径 \| 密码 \| 密码同 \| 保险箱 \| 跳板机 \| X11转发 \| X11显示/m);
   assert.equal(text.indexOf('secret-123'), -1);
   var lines = text.split('\n').filter(function (l) { return l.indexOf(base.id) === 0; });
   assert.equal(lines.length, 1);
   assert.match(lines[0], /\| base \| .*\| password \|/);
   var webLine = text.split('\n').find(function (l) { return l.indexOf(web.id) === 0; });
-  assert.ok(webLine.trim().endsWith('| root@10.0.0.1 | N'));
+  assert.ok(webLine.trimEnd().endsWith('| root@10.0.0.1 | N |  | N |'));
 
   // 导出的文本可以原样重新保存
   var res = v.applyConnectionBatch(text, {});
@@ -88,9 +88,9 @@ test('batch: 保险箱列支持导出、导入与移动，锁定保险箱时阻�
   assert.match(exported, /\| 保险箱/);
   assert.equal(exported.includes('s-pass'), false);
   var secretLine = exported.split('\n').find(function (l) { return l.indexOf(secret.id) === 0; });
-  assert.ok(secretLine.trim().endsWith('| Y'));
+  assert.ok(secretLine.trimEnd().endsWith('| Y |  | N |'));
   var normalLine = exported.split('\n').find(function (l) { return l.indexOf(normal.id) === 0; });
-  assert.ok(normalLine.trim().endsWith('| N'));
+  assert.ok(normalLine.trimEnd().endsWith('| N |  | N |'));
   var re = v.applyConnectionBatch(exported, {});
   assert.equal(re.updated, 3);
   assert.equal(byName(v, 'secret').inVault, true);
@@ -242,6 +242,52 @@ test('batch: 密码列 留空保持不变 / - 清除 / 新值覆盖；删除连�
   assert.equal(byName(v, 'linked'), undefined);
   assert.equal(byName(v, 'child').passwordFrom, '');
   assert.equal(src.id, keepId);
+});
+
+test('batch: 跳板机与 X11 转发列支持导出导入、校验引用并清理失效引用', async function () {
+  var v = await newVault();
+  v.applyConnectionBatch('id | 名称 | 主机 | 用户名 | 密码\n | jump | 10.0.0.9 | root | jp\n | target | 10.0.0.10 | root | tp', {});
+  var jump = byName(v, 'jump');
+  var target = byName(v, 'target');
+
+  var res = v.applyConnectionBatch('id | 跳板机 | X11转发 | X11显示\n' + target.id + ' | ' + jump.id + ' | Y | :0', {});
+  assert.equal(res.updated, 1);
+  var updated = byName(v, 'target');
+  assert.equal(updated.jumpConnectionId, jump.id);
+  assert.equal(updated.x11Forward, true);
+  assert.equal(updated.x11Display, ':0');
+  assert.equal(byName(v, 'jump').x11Forward, false);
+
+  // 导出带列名与三列值，重新导入保持原值
+  var exported = v.exportConnectionsText();
+  assert.match(exported, /^id \| .*\| 保险箱 \| 跳板机 \| X11转发 \| X11显示/m);
+  var targetLine = exported.split('\n').find(function (l) { return l.indexOf(target.id) === 0; });
+  assert.ok(targetLine.includes('| ' + jump.id + ' | Y | :0'));
+  var re = v.applyConnectionBatch(exported, {});
+  assert.equal(re.updated, 2);
+  assert.equal(byName(v, 'target').jumpConnectionId, jump.id);
+  assert.equal(byName(v, 'target').x11Display, ':0');
+
+  // 循环引用通过批量保存拒绝且不落盘
+  assert.throws(function () {
+    v.applyConnectionBatch('id | 名称 | 主机 | 用户名 | 密码 | 跳板机\n' + jump.id + ' | jump | 10.0.0.9 | root |  | ' + target.id, {});
+  }, function (e) { return e.code === 'BATCH_INVALID' && /循环引用/.test(e.message); });
+  assert.equal(byName(v, 'jump').jumpConnectionId, '');
+
+  // 不存在的跳板机、非 SSH 跳板机、非法 X11 标记与地址
+  var missing = batch.parse('id | 跳板机\n' + target.id + ' | missing-id', [jump, target]);
+  assert.ok(missing.errors.some(function (e) { return e.includes('跳板机连接不存在'); }));
+  var vnc = v.upsertConnection({ name: 'v', protocol: 'vnc', host: '10.0.0.20', port: 5900, username: 'root', authType: 'password' }, { password: 'v' });
+  var nonSsh = batch.parse('id | 跳板机\n' + target.id + ' | ' + vnc.id, [jump, target, vnc]);
+  assert.ok(nonSsh.errors.some(function (e) { return e.includes('跳板机必须是 SSH 连接'); }));
+  var badFlag = batch.parse('名称 | 主机 | 用户名 | 密码 | X11转发\nx | 10.0.0.30 | root | p | maybe', []);
+  assert.ok(badFlag.errors.some(function (e) { return e.includes('“X11转发”列只支持填写 Y 或 N'); }));
+  var badDisplay = batch.parse('名称 | 主机 | 用户名 | 密码 | X11显示\nx | 10.0.0.30 | root | p | bad display', []);
+  assert.ok(badDisplay.errors.some(function (e) { return e.includes('“X11显示”地址不能包含空白或控制字符'); }));
+
+  // 删除跳板机连接时，依赖它的连接自动解除跳板机引用
+  v.deleteConnection(jump.id);
+  assert.equal(byName(v, 'target').jumpConnectionId, '');
 });
 
 test('batch: Tab 分隔、引号转义、无表头默认列顺序与校验错误', async function () {

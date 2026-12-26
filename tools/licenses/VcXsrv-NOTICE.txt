@@ -1,0 +1,25 @@
+HTerm bundles unmodified VcXsrv binaries for Windows x64.
+
+Project: VcXsrv
+Upstream: https://github.com/marchaesen/vcxsrv
+Version: 21.1.16.1
+Release installer: vcxsrv-64.21.1.16.1.installer.exe
+Installer SHA-256: df7fed8f49665d0592528ab6be9d07111ea73c6848283d128b77690e05b8f90b
+License: GNU General Public License version 3 (see GPL-3.0.txt in this directory)
+
+Corresponding source code for this exact version:
+https://github.com/marchaesen/vcxsrv/tree/21.1.16.1
+Source archive:
+https://github.com/marchaesen/vcxsrv/archive/refs/tags/21.1.16.1.tar.gz
+
+VcXsrv is based on X.Org / Cygwin-X and includes or links against components such as
+X.Org, libX11, libxcb, OpenSSL, Mesa, FreeType, libxml2, libiconv, zlib and Microsoft
+Visual C++ runtime libraries. Their license texts and copyright notices are available
+in the upstream release source archive. The runtime binaries and libraries in this
+directory are copied from the official upstream installer without modification; HTerm
+launches vcxsrv.exe as a separate process and does not link it into HTerm.
+
+Distribution note: unused installer extras (demo clients, uninstaller, locales,
+bitmaps) and unneeded font/XKB data are omitted to reduce package size. The included
+runtime binaries are unmodified; font and XKB data remain under their original
+upstream/component licenses.

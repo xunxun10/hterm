@@ -79,6 +79,11 @@ function require_modules() {
 function cmd_run() {
   require_modules
   Info "启动 Electron 开发模式..."
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+      node "$S_DIR/tools/fetch_vcxsrv.js" --optional || true
+      ;;
+  esac
   # 直接调用本地 Electron 二进制，避免 npm 启动开销
   local electron_bin="$S_DIR/node_modules/electron/dist/electron"
   case "$(uname -s)" in
@@ -147,6 +152,9 @@ function cmd_build() {
   fi
   case "$target" in
     win-x64)
+      Info "准备内置 VcXsrv 便携文件..."
+      node "$S_DIR/tools/fetch_vcxsrv.js"
+      CheckOption "准备内置 VcXsrv 失败"
       Info "构建 Windows x64 目录版..."
       cd "$S_DIR" && npm run dist
       CheckOption "Windows 构建失败"

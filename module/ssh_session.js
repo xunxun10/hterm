@@ -65,10 +65,38 @@ function normalizeJump(jump) {
   return normalized;
 }
 
+function hasOwn(obj, key) {
+  return !!obj && Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+/** 从一次性凭据中取出适用于指定连接的部分；byConnection 用于跳板机/嵌套目标的逐跳密码 */
+function pickSecretForConnection(secret, connectionId, allowPlain) {
+  if (!secret || typeof secret !== 'object') return {};
+  if (secret.byConnection && typeof secret.byConnection === 'object') {
+    if (!hasOwn(secret.byConnection, connectionId)) return {};
+    var item = secret.byConnection[connectionId];
+    return item && typeof item === 'object' ? { password: item.password, passphrase: item.passphrase } : {};
+  }
+  if (!allowPlain) return {};
+  return { password: secret.password, passphrase: secret.passphrase };
+}
+
+/** _connectProfile 可能直接收到嵌套/控制会话传入的 byConnection 凭据 */
+function resolveConnectOneTime(raw, connectionId) {
+  if (!raw || typeof raw !== 'object') return {};
+  if (raw.byConnection && typeof raw.byConnection === 'object') {
+    if (!hasOwn(raw.byConnection, connectionId)) return {};
+    var item = raw.byConnection[connectionId];
+    return item && typeof item === 'object' ? { password: item.password, passphrase: item.passphrase } : {};
+  }
+  return raw;
+}
+
 /**
  * 管理 SSH 连接、终端通道和 SFTP 通道。
  * 同一 session 可以同时承载终端和 SFTP；所有通道关闭后自动断开。
  * 支持在一条已就绪的 SSH 会话上通过 direct-tcpip 通道（forwardOut）连接到下一台主机。
+ * 连接可配置已保存的跳板机（jumpConnectionId），支持多级链式跳板。
  */
 class SshSessionManager {
   constructor(options) {
@@ -76,20 +104,82 @@ class SshSessionManager {
     this.knownHosts = options.knownHosts || new KnownHosts();
     this.emit = options.emit || function () {};
     this.getDefaultAgentPath = typeof options.defaultAgentPath === 'function' ? options.defaultAgentPath : defaultAgentPath;
+    this.x11Options = options.x11 || {};
     this.sessions = new Map();
     this.terms = new Map();
     this.sfts = new Map();
   }
 
-  /** 内部：按连接 ID 创建一条 ssh2 连接 */
-  async _connect(connectionId, oneTimeSecret) {
+  _findReadySession(connectionId, expectedProfile) {
+    var found = null;
+    var expected = expectedProfile || null;
+    this.sessions.forEach(function (s) {
+      if (found || !s || s.connectionId !== connectionId || s.state !== 'ready') return;
+      if (expected) {
+        var p = s.profile || {};
+        if (String(p.host || '').trim().toLowerCase() !== String(expected.host || '').trim().toLowerCase()) return;
+        if ((parseInt(p.port, 10) || 22) !== (parseInt(expected.port, 10) || 22)) return;
+        if (String(p.username || '').trim() !== String(expected.username || '').trim()) return;
+        if (String(p.jumpConnectionId || '').trim() !== String(expected.jumpConnectionId || '').trim()) return;
+      }
+      found = s;
+    });
+    return found;
+  }
+
+  /** 内部：按连接 ID 创建一条 ssh2 连接；若该连接配置了跳板机则先建立跳板机会话 */
+  async _connect(connectionId, oneTimeSecret, options) {
+    options = options || {};
+    var allowPlain = options.allowPlain !== false;
     var conn = this.vault.getConnectionForConnect(connectionId);
-    return await this._connectProfile(conn.profile, conn.secret || {}, {
+    var profile = conn.profile || {};
+    var secret = conn.secret || {};
+    var jumpId = String(profile.jumpConnectionId || '').trim();
+
+    if (jumpId && jumpId !== connectionId) {
+      // 按当前保存的跳板机配置校验可复用会话，避免编辑跳板机后仍走已打开的旧会话
+      var jumpConn = this.vault.getConnectionForConnect(jumpId);
+      var parent = this._findReadySession(jumpId, jumpConn.profile || {});
+      var reusedParent = !!parent;
+      if (!parent) parent = await this._connect(jumpId, oneTimeSecret, { allowPlain: false });
+      var jumpRoute = {
+        sessionId: parent.id,
+        connectionId: jumpId,
+        host: (parent.profile && parent.profile.host) || profile.host || '',
+        port: parseInt((parent.profile && parent.profile.port) || profile.port, 10) || 22,
+        username: (parent.profile && parent.profile.username) || profile.username || '',
+        key: 'saved|' + jumpId + '|' + parent.id
+      };
+      try {
+        return await this._connectProfile(profile, secret, {
+          connectionId: connectionId,
+          oneTimeSecret: pickSecretForConnection(oneTimeSecret, connectionId, allowPlain),
+          jump: jumpRoute,
+          allowPasswordFallback: false,
+          holdParent: true
+        });
+      } catch (e) {
+        // 本次新建的跳板机会话若没有任何通道（例如目标认证提示、转发失败）应立即回收
+        if (!reusedParent && parent && parent.channels.size === 0 && parent.pending <= 0) {
+          this.closeSession(parent.id);
+        }
+        throw e;
+      }
+    }
+
+    return await this._connectProfile(profile, secret, {
       connectionId: connectionId,
-      oneTimeSecret: oneTimeSecret,
+      oneTimeSecret: pickSecretForConnection(oneTimeSecret, connectionId, allowPlain),
       jump: null,
       allowPasswordFallback: false
     });
+  }
+
+  _closeX11Relay(session) {
+    if (!session || !session.x11Relay) return;
+    var relay = session.x11Relay;
+    session.x11Relay = null;
+    try { relay.close(); } catch (e) {}
   }
 
   /**
@@ -153,7 +243,7 @@ class SshSessionManager {
   async _connectProfile(profile, secret, options) {
     options = options || {};
     var connectionId = options.connectionId || '';
-    var oneTime = options.oneTimeSecret || {};
+    var oneTime = resolveConnectOneTime(options.oneTimeSecret, connectionId);
     var allowPasswordFallback = !!options.allowPasswordFallback;
     var jump = options.jump || null;
     secret = secret || {};
@@ -179,8 +269,37 @@ class SshSessionManager {
       parentHold: null,
       baseShellPid: 0,
       nestedShellPid: 0,
-      detectionTargetCache: null
+      detectionTargetCache: null,
+      x11Relay: null
     };
+
+    if (profile.x11Forward) {
+      if (!session.x11Relay) {
+        var X11Relay = require('./x11_relay').X11Relay;
+        var xserverManager = null;
+        if (!String(profile.x11Display || '').trim() && this.x11Options.xserver &&
+            typeof this.x11Options.xserver.supportsManaged === 'function' &&
+            this.x11Options.xserver.supportsManaged() &&
+            (typeof this.x11Options.xserver.isAvailable !== 'function' || this.x11Options.xserver.isAvailable())) {
+          // 内置 X 服务器不可用时不传入管理器，按界面提示回退到系统 DISPLAY
+          xserverManager = this.x11Options.xserver;
+        }
+        var relay = new X11Relay({
+          sessionId: session.id,
+          connectionId: connectionId,
+          display: profile.x11Display || '',
+          authFile: this.x11Options.authFile || '',
+          env: this.x11Options.env || process.env,
+          homedir: this.x11Options.homedir || os.homedir(),
+          platform: this.x11Options.platform || process.platform,
+          timeoutMs: this.x11Options.timeoutMs,
+          xserverManager: xserverManager,
+          emit: this.emit
+        });
+        session.x11Relay = relay;
+        relay.attach(client);
+      }
+    }
 
     var config = {
       host: host,
@@ -201,6 +320,7 @@ class SshSessionManager {
         if (result.status === 'match') return true;
         var d = {
           sessionId: session.id,
+          connectionId: connectionId,
           host: host,
           port: port,
           keyType: result.keyType,
@@ -230,7 +350,7 @@ class SshSessionManager {
     if (effectiveAuth === 'password') {
       var pw = oneTime.password !== undefined ? oneTime.password : (profile.rememberPassword === false ? undefined : secret.password);
       if (typeof pw !== 'string' || pw.length === 0) {
-        throw new AppError('AUTH_REQUIRED', '需要输入密码', { connectionId: connectionId, kind: 'password' });
+        throw new AppError('AUTH_REQUIRED', '需要输入密码', { connectionId: connectionId, kind: 'password', host: host, port: port, username: username, name: profile.name || '' });
       }
       authPassword = pw;
       config.password = pw;
@@ -250,7 +370,7 @@ class SshSessionManager {
       var agentPath = profile.agent || this.getDefaultAgentPath();
       if (!agentPath) {
         if (allowPasswordFallback) {
-          throw new AppError('AUTH_REQUIRED', '需要输入密码', { connectionId: connectionId, kind: 'password' });
+          throw new AppError('AUTH_REQUIRED', '需要输入密码', { connectionId: connectionId, kind: 'password', host: host, port: port, username: username, name: profile.name || '' });
         }
         throw new AppError('NO_AGENT', '未找到可用的 ssh-agent，请设置 SSH_AUTH_SOCK 或在连接中填写 agent 路径');
       }
@@ -266,6 +386,11 @@ class SshSessionManager {
       if (!parent || parent.state !== 'ready') {
         throw new AppError('JUMP_SESSION_CLOSED', '原 SSH 会话已断开，无法连接到 ' + host + ':' + port);
       }
+      // 已保存的跳板机（holdParent）以及多跳嵌套控制会话需要子会话持有父会话；
+      // 终端里手动发起的嵌套 SSH 仍由原终端通道持有，终端关闭时断开整条链路。
+      if (options.holdParent || parent.jumpKey) {
+        session.parentHold = { session: parent, token: this._hold(parent) };
+      }
       try {
         jumpStream = await new Promise(function (resolve, reject) {
           parent.client.forwardOut('127.0.0.1', 0, host, port, function (err, stream) {
@@ -274,6 +399,7 @@ class SshSessionManager {
           });
         });
       } catch (e) {
+        this._releaseParentHold(session);
         throw new AppError('JUMP_FAILED', '通过原 SSH 会话转发到 ' + host + ':' + port + ' 失败: ' + (e && e.message ? e.message : e), { host: host, port: port });
       }
       jumpStream.on('error', function (err) {
@@ -281,9 +407,6 @@ class SshSessionManager {
       });
       config.sock = jumpStream;
       session.jumpStream = jumpStream;
-      // 多跳时子会话存活期间保活其嵌套控制父会话，避免上层控制会话释放导致排队传输中断；
-      // 基础终端会话仍由终端通道自身持有，终端关闭时应正常断开整条链路。
-      if (parent.jumpKey) session.parentHold = { session: parent, token: this._hold(parent) };
     }
 
     var connectError = null;
@@ -305,7 +428,7 @@ class SshSessionManager {
           var agentErr = /agent/i.test(rawMsg);
           var networkLike = !agentErr && /ECONN|ENOTFOUND|ETIMEDOUT|Timed out|handshake|Host denied|Host verification/i.test(rawMsg);
           if (!networkLike) {
-            err = new AppError('AUTH_REQUIRED', '需要输入密码', { connectionId: connectionId, kind: 'password' });
+            err = new AppError('AUTH_REQUIRED', '需要输入密码', { connectionId: connectionId, kind: 'password', host: host, port: port, username: username, name: profile.name || '' });
           }
         }
       }
@@ -349,6 +472,7 @@ class SshSessionManager {
         session.jumpStream = null;
         try { js.end(); } catch (e) {}
       }
+      self._closeX11Relay(session);
       self._releaseParentHold(session);
       if (self.sessions.get(session.id) === session) self.sessions.delete(session.id);
       if (!settled) {
@@ -376,6 +500,7 @@ class SshSessionManager {
         session.jumpStream = null;
         try { jumpStream.destroy(); } catch (err4) {}
       }
+      this._closeX11Relay(session);
       this._releaseParentHold(session);
       throw e;
     }
@@ -389,13 +514,19 @@ class SshSessionManager {
     var net = friendlyNetError(err);
     if (net) return new AppError('NETWORK_ERROR', net, { host: profile.host, port: profile.port });
     if (/Encrypted private key detected|Bad passphrase|bad passphrase|passphrase/i.test(msg)) {
-      return new AppError('AUTH_REQUIRED', '私钥已加密，需要输入私钥口令', { connectionId: session.connectionId, kind: 'passphrase' });
+      return new AppError('AUTH_REQUIRED', '私钥已加密，需要输入私钥口令', {
+        connectionId: session.connectionId, kind: 'passphrase',
+        host: profile.host || '', port: parseInt(profile.port, 10) || 22, username: profile.username || ''
+      });
     }
     if (/All configured authentication methods failed|authentication methods failed|Cannot parse privateKey/i.test(msg)) {
       if (/Cannot parse privateKey/i.test(msg)) {
         return new AppError('KEY_INVALID', '私钥格式无法识别或口令不正确: ' + msg);
       }
-      return new AppError('AUTH_FAILED', '认证失败，请检查用户名、密码或密钥');
+      return new AppError('AUTH_FAILED', '认证失败，请检查用户名、密码或密钥', {
+        connectionId: session.connectionId, kind: 'password',
+        host: profile.host || '', port: parseInt(profile.port, 10) || 22, username: profile.username || ''
+      });
     }
     if (/Timed out while waiting for handshake|Timed out while waiting for socket|handshake/i.test(msg)) {
       return new AppError('NETWORK_ERROR', '连接超时或握手失败: ' + msg);
@@ -627,6 +758,7 @@ class SshSessionManager {
     if (!s) return;
     this.sessions.delete(sessionId);
     s.state = 'closed';
+    this._closeX11Relay(s);
     this._releaseParentHold(s);
     try { s.client.end(); } catch (e) {}
     setTimeout(function () {
@@ -665,12 +797,34 @@ class SshSessionManager {
     var self = this;
     session.pending++;
     var stream;
-    try {
-      stream = await new Promise(function (resolve, reject) {
-        session.client.shell({ rows: rows, cols: cols, height: 0, width: 0, term: 'xterm-256color' }, function (err, s) {
-          if (err) reject(err); else resolve(s);
-        });
+    var wantX11 = !!(session.profile && session.profile.x11Forward);
+    var shellWindow = { rows: rows, cols: cols, height: 0, width: 0, term: 'xterm-256color' };
+    function requestShell(withX11) {
+      return new Promise(function (resolve, reject) {
+        function done(err, s) { if (err) reject(err); else resolve(s); }
+        if (withX11) {
+          session.client.shell(shellWindow, { x11: { single: false, screen: 0, protocol: 'MIT-MAGIC-COOKIE-1' } }, done);
+        } else {
+          session.client.shell(shellWindow, done);
+        }
       });
+    }
+    try {
+      try {
+        stream = await requestShell(wantX11);
+      } catch (e) {
+        if (!wantX11 || !/X11/i.test((e && e.message) || '')) throw e;
+        // 远端服务器拒绝 x11-req 时仍允许打开普通终端，并提示用户 X11 未启用
+        MyLog.warn('x11 request rejected, fallback to plain shell', { sessionId: session.id, error: e && e.message });
+        self.emit('ssh:x11', {
+          sessionId: session.id,
+          connectionId: session.connectionId,
+          state: 'unavailable',
+          level: 'info',
+          message: '远端服务器拒绝了 X11 转发请求，终端已在不启用 X11 转发的情况下打开'
+        });
+        stream = await requestShell(false);
+      }
     } catch (e) {
       session.pending = Math.max(0, session.pending - 1);
       if (session.channels.size === 0) this.closeSession(session.id);

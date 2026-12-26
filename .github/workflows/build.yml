@@ -51,6 +51,10 @@ jobs:
         shell: bash
         run: npm test
 
+      - name: Fetch bundled X server
+        shell: bash
+        run: node tools/fetch_vcxsrv.js
+
       - name: Build package
         shell: bash
         run: bash dev.sh pack

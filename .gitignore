@@ -9,6 +9,8 @@ dist/
 out/
 build/
 release/
+vendor/vcxsrv/
+vendor/vcxsrv.staging-*/
 *.exe
 *.AppImage
 *.deb

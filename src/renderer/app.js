@@ -100,7 +100,7 @@
     ]);
     var infoRes = initResults[0];
     if (infoRes.ok) App.appInfo = infoRes.data;
-    else App.appInfo = { home: '', platform: '', isWindows: false, agentPath: '', shortcuts: [], version: '', electron: '', chrome: '', node: '', arch: '', dataDir: '', logDir: '' };
+    else App.appInfo = { home: '', platform: '', isWindows: false, agentPath: '', shortcuts: [], version: '', electron: '', chrome: '', node: '', arch: '', dataDir: '', logDir: '', supportsManagedX11: false };
     var sc = initResults[1];
     if (sc.ok) App.shortcuts = sc.data || [];
 
@@ -192,6 +192,9 @@
         App.sftpTabs.handleSessionClosed(payload.sessionId, payload.state);
         break;
       case 'ssh:banner': App.terminalTabs.onBanner(payload.sessionId, payload.message); break;
+      case 'ssh:x11':
+        if (payload && payload.message) UI.toast(payload.message, payload.level === 'error' ? 'error' : 'info', payload.level === 'error' ? 5600 : 3600);
+        break;
       case 'sftp:closed': App.sftpTabs.handleClosed(payload); break;
       case 'transfer:update': onTransferUpdate(payload); break;
       case 'ssh:links-available': drainSshLinks(); break;
@@ -1296,6 +1299,7 @@
       el('div', { className: 'help-faq-list' }, [
         helpFaq('首次连接时为什么要确认主机指纹？', 'HTerm 使用 ~/.ssh/known_hosts 校验主机身份。首次连接会显示 SHA-256 指纹，核对无误后点击“信任并继续”；如果之后指纹发生变化，会中止连接并给出警告，防止中间人攻击。'),
         helpFaq('密码和私钥口令保存在哪里？', '输入的密码和私钥口令默认自动加密写入主进程管理的保险箱，界面中不会回显明文；留空则不保存，每次连接时再询问。普通连接使用系统安全存储或设备绑定自动解锁；勾选“放入保险箱”的连接由主密码保护，启动时不要求输入主密码，打开这些连接时才按需输入主密码解锁，解锁 12 小时后自动锁定。'),
+        helpFaq('跳板机与 X11 转发怎么用？', '编辑 SSH 连接时可在“跳板机”中选择另一个已保存的 SSH 连接作为跳板，跳板机自身也可继续选择形成多级链式跳板；终端、SFTP 与传输任务会共用该链路，首次连接需逐跳确认主机密钥并按需输入密码。勾选“启用 X11 转发”后，Windows 版默认在“本地 X 显示”留空时，为每个 SSH 会话按需启动内置的独立隔离 X 服务器（随机认证 cookie、仅会话内可用、禁用剪贴板共享），会话结束自动关闭；Linux 版留空则使用系统 DISPLAY，常见 Linux 桌面（X11 或带 Xwayland 的 Wayland）通常已自带 X 服务器，无需额外安装；无图形界面的服务器或未启用 Xwayland 的环境需自行准备。填写 :0 等地址会改用本机已有 X 服务器，隔离较弱。X11 协议本身隔离能力有限，仅建议对可信服务器启用。'),
         helpFaq('传输时遇到同名文件怎么办？', '传输队列会弹出冲突处理窗口，可以逐项选择跳过、自动重命名或覆盖，也可以勾选“对本任务后续所有冲突使用相同处理方式”。'),
         helpFaq('标签栏右侧的搜索框和 ⇅ 图标有什么用？', '直接在搜索框输入名称、主机、用户名、分组或端口，下方实时列出匹配的连接（点击后列出全部，不弹出额外输入框），输入数字时优先显示主机末段数字完全匹配的连接，点击或按 Enter 即可打开连接（已有终端标签时直接切换）；⇅ 图标为当前 SSH 标签在终端下方打开并同步当前目录的文件传输面板。原标签下方的信息条已省略，右键标签可以清屏、重连或关闭标签。'),
         helpFaq('如何切换主题皮肤？', '打开“设置 → 通用”，在“外观”中选择“深色”或“淡色”即可立即切换；选择会保存到数据目录的 ui-state.json，重启后自动恢复，终端配色也会同步切换。'),
@@ -1885,7 +1889,7 @@
       existing = (App.connections || []).find(function (x) { return x.id === existing.id; }) || existing;
     }
     var isEdit = !!existing;
-    var src = existing || { name: '', group: '', protocol: 'ssh', domain: '', host: '', port: 22, username: '', authType: 'password', privateKeyPath: '', agent: '', rememberPassword: true, rememberPassphrase: true, inVault: true };
+    var src = existing || { name: '', group: '', protocol: 'ssh', domain: '', host: '', port: 22, username: '', authType: 'password', privateKeyPath: '', agent: '', rememberPassword: true, rememberPassphrase: true, inVault: true, jumpConnectionId: '', x11Forward: false, x11Display: '' };
     if (!existing && prefill && typeof prefill === 'object') {
       src.host = prefill.host || '';
       src.port = prefill.port || 22;
@@ -1945,6 +1949,35 @@
     // 下方仅在范围写法错误时显示提示，其余说明放在字段标题的 title 中
     var hostHint = el('div', { className: 'field-hint host-range-hint hidden' });
     form.appendChild(hostHint);
+
+    // 跳板机（仅 SSH）：选择一个已保存的 SSH 连接作为跳板，跳板机自身可继续配置形成多级链
+    var selfConnId = isEdit ? String(src.id || '') : '';
+    function jumpLeadsToSelf(candidate) {
+      var cur = candidate;
+      var seen = {};
+      while (cur) {
+        var cid = String(cur.id || '');
+        if (!cid || seen[cid]) break;
+        seen[cid] = true;
+        if (selfConnId && cid === selfConnId) return true;
+        var nextId = String(cur.jumpConnectionId || '');
+        if (!nextId) break;
+        cur = (App.connections || []).find(function (x) { return x.id === nextId; }) || null;
+      }
+      return false;
+    }
+    var jumpCandidates = (App.connections || []).filter(function (x) {
+      return connProtocol(x) === 'ssh' && !jumpLeadsToSelf(x);
+    });
+    var jumpOptions = [el('option', { value: '', text: '不使用跳板机' })].concat(jumpCandidates.map(function (x) {
+      var label = (x.name || x.host || '') + '（' + (x.username || '') + '@' + (x.host || '') + ':' + (x.port || 22) + '）';
+      return el('option', { value: x.id, text: label });
+    }));
+    var jumpSelect = el('select', { className: 'input' }, jumpOptions);
+    jumpSelect.value = src.jumpConnectionId && jumpCandidates.some(function (x) { return x.id === src.jumpConnectionId; }) ? src.jumpConnectionId : '';
+    var jumpField = field('跳板机（可选）', jumpSelect, '先连接到选中的已保存 SSH 连接，再通过 direct-tcpip 转发到当前目标；跳板机自身也可继续配置跳板机，形成多级跳板。需要先信任跳板机的主机密钥。');
+    var jumpRow = el('div', { className: 'form-grid jump-row' }, [jumpField]);
+    form.appendChild(jumpRow);
 
     // 认证方式与密码区
     function shareRefOf(x) {
@@ -2039,8 +2072,40 @@
     var agentChecks = el('div', { className: 'check-row' });
     agentSection.appendChild(agentChecks);
 
+    // X11 转发区（仅 SSH）：由主进程通过 x11 通道把远端图形程序转接到隔离或本机 X 服务器
+    var hasManagedX11 = !!(App.appInfo && App.appInfo.supportsManagedX11);
+    var x11Check = el('input', { type: 'checkbox' });
+    x11Check.checked = !!src.x11Forward;
+    var x11Label = el('label', { className: 'checkline' }, [x11Check, el('span', { text: '启用 X11 转发' })]);
+    var x11DisplayInput = el('input', {
+      className: 'input mono', type: 'text', value: src.x11Display || '',
+      placeholder: hasManagedX11 ? '留空使用 HTerm 隔离 X 显示（内置 X 服务器）' : '留空使用系统 DISPLAY；例如 :0 或 127.0.0.1:0',
+      spellcheck: 'false'
+    });
+    var x11DisplayHint = hasManagedX11
+      ? '留空时由 HTerm 为当前 SSH 会话启动独立隔离的 X 服务器：随机认证 cookie、会话结束自动关闭、默认禁用剪贴板共享；请保持系统防火墙开启，不要放行外部入站。填写 :0 等则改用本机已有 X 服务器，隔离较弱。'
+      : '留空使用环境变量 DISPLAY，未设置时默认 :0；也可填写 :0、127.0.0.1:0、[::1]:0 等。常见 Linux 桌面（X11 或带 Xwayland 的 Wayland）通常已自带 X 服务器，无需额外安装；无图形界面的环境需自行准备。端口按 6000+显示编号计算，Linux/macOS 优先连接本地 Unix socket。';
+    var x11DisplayField = field('本地 X 显示（可选）', x11DisplayInput, x11DisplayHint);
+    var x11Hint = el('div', { className: 'field-hint', text: x11DisplayHint });
+    var x11Section = el('div', { className: 'auth-section' });
+    var x11Checks = el('div', { className: 'check-row' }, [x11Label]);
+    x11Section.appendChild(x11Checks);
+    x11Section.appendChild(x11DisplayField);
+    x11Section.appendChild(x11Hint);
+    function updateX11Fields() {
+      x11DisplayField.classList.toggle('hidden', !x11Check.checked);
+      x11Hint.classList.toggle('hidden', !x11Check.checked);
+    }
+    x11Check.addEventListener('change', updateX11Fields);
+    x11Label.title = hasManagedX11
+      ? '通过 SSH 将远端图形程序连接到 HTerm 内置的隔离 X 服务器（每个会话独立实例、随机认证 cookie、禁用剪贴板共享）；也可填写本机 X 显示地址改用已有 X 服务器。仅建议对可信服务器启用。'
+      : '通过 SSH 将远端图形程序连接到本机 X 服务器（如 VcXsrv、Xming、XQuartz 或 Linux 桌面 X 服务）。常见 Linux 桌面（X11 或带 Xwayland 的 Wayland）通常已自带，无需额外安装；无图形界面的环境需自行准备并确保 X 服务器已启动。X11 协议隔离较弱，不建议对不信任的服务器启用。';
+    x11Check.title = x11Label.title;
+    updateX11Fields();
+
     form.appendChild(keySection);
     form.appendChild(agentSection);
+    form.appendChild(x11Section);
     form.appendChild(el('div', { className: 'form-grid two conn-name-row' }, [
       field('分组', groupInput),
       field('名称', nameInput)
@@ -2080,6 +2145,8 @@
       pwdSection.classList.toggle('hidden', !(isPassword || isShare));
       keySection.classList.toggle('hidden', !isSsh || t !== 'key');
       agentSection.classList.toggle('hidden', !isSsh || t !== 'agent');
+      jumpRow.classList.toggle('hidden', !isSsh);
+      x11Section.classList.toggle('hidden', !isSsh);
       // “放入保险箱”复选框放在原“加密保存密码”位置，并随认证方式切换所在区域
       if (isPassword || isShare) pwdChecks.insertBefore(inVaultLabel, pwdChecks.firstChild);
       else if (isSsh && t === 'key') keyChecks.insertBefore(inVaultLabel, keyChecks.firstChild);
@@ -2226,12 +2293,17 @@
         privateKeyPath: keyInput.value.trim(), agent: agentInput.value.trim(),
         // 凭据默认加密保存；不填写密码/口令即不保存，连接时再询问
         rememberPassword: true, rememberPassphrase: true,
-        inVault: inVaultCheck.checked
+        inVault: inVaultCheck.checked,
+        jumpConnectionId: protocol === 'ssh' ? jumpSelect.value : '',
+        x11Forward: protocol === 'ssh' ? !!x11Check.checked : false,
+        x11Display: protocol === 'ssh' ? x11DisplayInput.value.trim() : ''
       };
       if (!profile.host) { errBox.textContent = '请输入主机地址'; hostInput.focus(); return; }
       if (!profile.username && protocol !== 'vnc') { errBox.textContent = '请输入用户名'; userInput.focus(); return; }
       if (!Number.isInteger(profile.port) || profile.port < 1 || profile.port > 65535) { errBox.textContent = '端口必须在 1-65535 之间'; portInput.focus(); return; }
       if (effectiveAuth === 'key' && !profile.privateKeyPath) { errBox.textContent = '私钥认证需要填写私钥文件路径'; keyInput.focus(); return; }
+      if (protocol === 'ssh' && profile.x11Display && /[\s\u0000-\u001f\u007f]/.test(profile.x11Display)) { errBox.textContent = '本地 X 显示地址不能包含空白或控制字符'; x11DisplayInput.focus(); return; }
+      if (protocol === 'ssh' && profile.x11Display.length > 255) { errBox.textContent = '本地 X 显示地址过长'; x11DisplayInput.focus(); return; }
       if (/^-/.test(profile.host) || /^-/.test(profile.username)) { errBox.textContent = '主机名和用户名不能以 - 开头'; return; }
       var secretUpdate = {};
       if (effectiveAuth === 'password') {
@@ -2569,6 +2641,37 @@
 
   // ==================== 连接失败交互（主机密钥 / 临时凭据） ====================
 
+  // 合并重试凭据：byConnection 按连接 ID 逐跳保留，避免跳板机密码被目标主机密码覆盖
+  App.mergeSecretPatch = function (base, patch) {
+    var next = Object.assign({}, base || {});
+    if (patch && patch.byConnection && typeof patch.byConnection === 'object') {
+      next.byConnection = Object.assign({}, next.byConnection || {}, patch.byConnection);
+    } else if (patch && typeof patch === 'object') {
+      Object.assign(next, patch);
+    }
+    return next;
+  };
+
+  // 按跳板机链深度计算连接重试上限：每跳可能需要确认主机密钥并输入一次密码
+  App.maxConnectAttempts = function (connection) {
+    var depth = 0;
+    var seen = {};
+    var byId = {};
+    (App.connections || []).forEach(function (c) { if (c && c.id) byId[c.id] = c; });
+    var current = connection || null;
+    if (current && current.id && byId[current.id]) current = byId[current.id];
+    while (current && current.jumpConnectionId) {
+      var jumpId = String(current.jumpConnectionId).trim();
+      if (!jumpId || seen[jumpId]) break;
+      seen[jumpId] = true;
+      var jump = byId[jumpId];
+      if (!jump) break;
+      depth++;
+      current = jump;
+    }
+    return 5 + depth * 2;
+  };
+
   App.handleConnectFailure = async function (err, connection) {
     if (!err) return null;
     if (err.code === 'VAULT_LOCKED') {
@@ -2587,27 +2690,52 @@
       UI.toast('已更新 known_hosts，继续连接', 'success', 2200);
       return { retry: true };
     }
+
+    var details = err.details || {};
+    var hasDetailConn = Object.prototype.hasOwnProperty.call(details, 'connectionId');
+    var authId = hasDetailConn ? String(details.connectionId === undefined || details.connectionId === null ? '' : details.connectionId) : '';
+    var authConn = (authId && (App.connections || []).find(function (x) { return x.id === authId; })) || connection || {};
+    var secretKey = hasDetailConn ? authId : String((connection && connection.id) || '');
+    var isOtherConn = !!(hasDetailConn && connection && authId && authId !== String(connection.id || ''));
+    var promptUser = details.username || authConn.username || '';
+    var promptHost = details.host || authConn.host || '';
+    var targetLabel = promptUser + '@' + promptHost;
+    function secretPatch(secret) {
+      var by = {};
+      by[secretKey] = secret;
+      return { secret: { byConnection: by } };
+    }
+
     if (err.code === 'AUTH_REQUIRED') {
-      var kind = (err.details && err.details.kind) || 'password';
+      var kind = details.kind || 'password';
       var isPass = kind === 'passphrase';
+      var title = isPass
+        ? (isOtherConn ? '输入跳板机私钥口令' : '输入私钥口令')
+        : (isOtherConn ? '输入跳板机密码' : '输入 SSH 密码');
       var val = await UI.secretDialog({
-        title: isPass ? '输入私钥口令' : '输入 SSH 密码',
+        title: title,
         label: isPass ? '私钥口令' : '密码',
-        placeholder: isPass ? '该私钥已加密，请输入口令' : (connection.username + '@' + connection.host)
+        placeholder: isPass ? '该私钥已加密，请输入口令' : targetLabel,
+        hint: isOtherConn ? ('跳板机：' + ((authConn && authConn.name) || targetLabel) + '；仅用于本次连接，不会保存。') : undefined
       });
       if (val === null) return null;
-      if (isPass) return { secret: { passphrase: val } };
-      return { secret: { password: val } };
+      if (isPass) return secretPatch({ passphrase: val });
+      return secretPatch({ password: val });
     }
-    if (err.code === 'AUTH_FAILED' && (connection.authType === 'password' || connection.nested)) {
+    var canRetryPassword = isOtherConn
+      ? authConn.authType === 'password'
+      : !!(connection && (connection.authType === 'password' || connection.nested));
+    if (err.code === 'AUTH_FAILED' && canRetryPassword) {
       var val2 = await UI.secretDialog({
-        title: '认证失败',
+        title: isOtherConn ? '跳板机认证失败' : '认证失败',
         label: '重新输入密码',
-        placeholder: '用户名或密码不正确，请重试',
+        placeholder: isOtherConn
+          ? ('跳板机 ' + ((authConn && authConn.name) || targetLabel) + ' 用户名或密码不正确，请重试')
+          : '用户名或密码不正确，请重试',
         hint: '密码仅用于本次连接尝试；如需保存请在“编辑连接”中设置。'
       });
       if (val2 === null) return null;
-      return { secret: { password: val2 } };
+      return secretPatch({ password: val2 });
     }
     return null;
   };
