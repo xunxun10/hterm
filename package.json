@@ -1,7 +1,7 @@
 {
   "name": "hterm",
   "productName": "HTerm",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "简洁、好用的 SSH 终端、文件传输、VNC 与远程桌面工具",
   "main": "src/main/index.js",
   "author": "xunxun10",

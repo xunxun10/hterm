@@ -5,10 +5,10 @@
 <h1>HTerm</h1>
 
 <p><strong>基于 Electron 的 SSH 终端、文件传输与远程桌面工具</strong></p>
-<p>集成 SSH / SFTP、VNC、远程桌面与加密保险箱，支持 Windows 与 Linux ARM64。</p>
+<p>集成 SSH / SFTP、VNC、远程桌面与加密保险箱；面向 UOS / deepin ARM64 与 Windows。</p>
 
 <p>
-  <a href="https://github.com/xunxun10/hterm/releases"><img alt="Version" src="https://img.shields.io/badge/version-0.1.3-blue.svg" /></a>
+  <a href="https://github.com/xunxun10/hterm/releases"><img alt="Version" src="https://img.shields.io/badge/version-0.1.4-blue.svg" /></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-green.svg" /></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20(UOS%2Fdeepin%20ARM)-lightgrey.svg" />
   <img alt="Electron" src="https://img.shields.io/badge/Electron-22-47848F?logo=electron&logoColor=white" />
@@ -30,10 +30,16 @@
 
 ***
 
+## 🎯 为什么选 HTerm
+
+- **适合谁**：UOS / deepin / 麒麟等信创 ARM64 桌面用户，以及需要 SSH / SFTP / VNC / RDP 的 Windows 用户。
+- **补什么缺口**：UOS / deepin 系统默认未内置图形化 SFTP、多级跳板机、SSH X11 转发和远程桌面客户端；HTerm 把这些集成进一个应用，无需再额外安装 SFTP 客户端、VNC Viewer 或 xfreerdp。
+- **立即下载**：前往 [Releases](https://github.com/xunxun10/hterm/releases) 下载 `hterm-linux-arm64-*.zip` 或 `hterm-win32-x64-*.zip`，解压后直接运行。
+
 ## 🖼️ 界面预览
 
 <p align="center">
-  <img src="res/img/help/main-window.jpg" alt="HTerm 主界面：连接列表、标签页终端与传输队列" width="900" />
+  <img src="res/img/help/demo.gif" alt="HTerm 演示：连接 SSH、执行命令并展开内嵌 SFTP" width="900" />
 </p>
 
 ## ✨ 特性
