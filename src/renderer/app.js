@@ -46,6 +46,8 @@
   var App = {
     appInfo: null,
     shortcuts: [],
+    recentLocalPaths: [],
+    lastDownloadDir: '',
     connections: [],
     connectionLastUsed: {},
     tabs: [{ id: 'welcome', type: 'welcome', title: '欢迎', icon: '◆', closable: false, status: '' }],
@@ -140,6 +142,8 @@
         if (typeof group === 'string') App.collapsedGroups[group] = true;
       });
       App.connectionLastUsed = (pref.data.connectionLastUsed && typeof pref.data.connectionLastUsed === 'object') ? pref.data.connectionLastUsed : {};
+      App.recentLocalPaths = Array.isArray(pref.data.recentLocalPaths) ? pref.data.recentLocalPaths.slice(0, 5) : [];
+      App.lastDownloadDir = typeof pref.data.lastDownloadDir === 'string' ? pref.data.lastDownloadDir : '';
     }
     applyTheme();
     applyMinimalMode();
@@ -463,6 +467,17 @@
       var ttab = App.terminalTabs.tabs.get(tab.id);
       var alive = !!(ttab && !ttab.disposed);
       var connected = !!(alive && ttab.sessionId && ttab.status === 'connected');
+      items.push({
+        icon: '复', label: '复制', disabled: !alive,
+        action: function () {
+          if (!ttab || ttab.disposed) return;
+          var src = ttab.connection || {};
+          // 复制标签新开独立 SSH 会话：取当前最新连接配置，避免沿用旧配置或共享原会话状态
+          var c = src.id ? (App.connections || []).find(function (x) { return x && x.id === src.id; }) : null;
+          if (!c) { UI.toast('该连接已不存在，无法复制标签', 'error'); return; }
+          openTerminal(c);
+        }
+      });
       items.push({ icon: '清', label: '清屏', disabled: !alive || !ttab.term, action: function () { if (ttab && ttab.term) { try { ttab.term.clear(); } catch (e) {} } } });
       items.push({ icon: '连', label: '重连', disabled: !alive || !!ttab.connecting, action: function () { if (ttab) App.terminalTabs.reconnect(ttab); } });
       items.push({ icon: '传', label: '文件传输', disabled: !connected, action: function () { if (ttab) App.terminalTabs._openSftpAt(ttab, ''); } });

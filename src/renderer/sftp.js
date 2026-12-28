@@ -24,12 +24,98 @@
     return null;
   }
 
-  // 单个上传入口：在同一个本地文件选择器中可同时勾选文件与文件夹
-  function pickLocalSources(targetDir) {
+  // 单个本地选择器：上传（可多选文件/文件夹）与下载（选择文件夹 / 保存文件名）共用
+  function localHome() {
+    return (window.App && window.App.appInfo && window.App.appInfo.home) || '';
+  }
+
+  function isWindowsPlatform() {
+    return !!(window.App && window.App.appInfo && window.App.appInfo.isWindows) ||
+      (window.hterm && window.hterm.platform === 'win32');
+  }
+
+  function localPathKey(p) {
+    var s = String(p || '').replace(/[\\/]+$/, '') || String(p || '');
+    return isWindowsPlatform() ? s.toLowerCase() : s;
+  }
+
+  function localChipLabel(p) {
+    var s = String(p || '').replace(/[\\/]+$/, '');
+    if (!s) return String(p || '/');
+    var i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+    return i >= 0 ? (s.slice(i + 1) || s) : s;
+  }
+
+  function sanitizeLocalFileName(name) {
+    var s = String(name || '').replace(/[\x00-\x1f]/g, '_');
+    if (isWindowsPlatform()) {
+      s = s.replace(/[<>:"/\\|?*]/g, '_').replace(/[. ]+$/g, '');
+      if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(s)) s = '_' + s;
+    } else {
+      s = s.replace(/\//g, '_');
+      if (s === '.' || s === '..') s = '_' + s;
+    }
+    return s || '_';
+  }
+
+  function isValidLocalFileName(name) {
+    if (!name || name === '.' || name === '..') return false;
+    if (/[\\/\x00-\x1f]/.test(name)) return false;
+    if (isWindowsPlatform()) {
+      if (/[<>:"|?*]/.test(name)) return false;
+      if (/[. ]$/.test(name)) return false;
+      if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(name)) return false;
+    }
+    return true;
+  }
+
+  function rememberLocalPath(p, isDownloadDir) {
+    if (!p) return Promise.resolve();
+    return window.hterm.invoke('local:remember-path', { path: p, downloadDir: !!isDownloadDir }).then(function (res) {
+      if (res && res.ok && Array.isArray(res.data) && window.App) window.App.recentLocalPaths = res.data.slice(0, 5);
+    }, function () {});
+  }
+
+  function buildLocalShortcutItems(roots) {
+    var app = window.App || {};
+    var defaults = [];
+    var seenDefaults = {};
+    function addDefault(name, p) {
+      if (!p) return;
+      var k = localPathKey(p);
+      if (seenDefaults[k]) return;
+      seenDefaults[k] = true;
+      defaults.push({ name: name, path: p });
+    }
+    (app.shortcuts || []).forEach(function (s) { if (s && s.path) addDefault(s.name, s.path); });
+    (roots || []).forEach(function (r) { if (r && r.path) addDefault(r.name, r.path); });
+    var totalSlots = defaults.length;
+    if (!totalSlots) return [];
+    var items = [];
+    var used = {};
+    function addItem(name, p, recent) {
+      if (!p) return;
+      var k = localPathKey(p);
+      if (used[k]) return;
+      used[k] = true;
+      items.push({ name: name, path: p, recent: !!recent });
+    }
+    (app.recentLocalPaths || []).slice(0, 5).forEach(function (p) {
+      if (typeof p === 'string' && p) addItem(localChipLabel(p), p, true);
+    });
+    defaults.forEach(function (d) { addItem(d.name, d.path, false); });
+    return items.slice(0, totalSlots);
+  }
+
+  function openLocalPicker(opts) {
+    opts = opts || {};
+    var mode = opts.mode || 'upload';
+    var isUpload = mode === 'upload';
     return new Promise(function (resolve) {
       var settled = false;
       var m = null;
-      var current = (window.App && window.App.lastLocalPickDir) || (window.App && window.App.appInfo && window.App.appInfo.home) || '';
+      var app = window.App || {};
+      var current = opts.startDir || (isUpload ? app.lastLocalPickDir : app.lastDownloadDir) || localHome() || '';
       var entries = [];
       var roots = [];
       var parent = null;
@@ -43,41 +129,65 @@
       var refreshBtn = UI.el('button', { className: 'icon-btn', type: 'button', text: '⟳', title: '刷新' });
       var pathbar = UI.el('div', { className: 'local-pick-pathbar' }, [upBtn, refreshBtn, pathInput]);
       var shortcuts = UI.el('div', { className: 'local-pick-shortcuts' });
-      var selectAll = UI.el('input', { type: 'checkbox', className: 'local-pick-all', title: '全选/取消全选' });
-      var listHead = UI.el('div', { className: 'local-pick-head' }, [
-        UI.el('span', { className: 'cell-chk' }, [selectAll]),
-        UI.el('span', { text: '名称' }),
-        UI.el('span', { text: '大小' }),
-        UI.el('span', { text: '修改时间' })
-      ]);
+      var selectAll = isUpload ? UI.el('input', { type: 'checkbox', className: 'local-pick-all', title: '全选/取消全选' }) : null;
+      var headCells = isUpload
+        ? [
+          UI.el('span', { className: 'cell-chk' }, [selectAll]),
+          UI.el('span', { text: '名称' }),
+          UI.el('span', { text: '大小' }),
+          UI.el('span', { text: '修改时间' })
+        ]
+        : [
+          UI.el('span', { text: '名称' }),
+          UI.el('span', { text: '大小' }),
+          UI.el('span', { text: '修改时间' })
+        ];
+      var listHead = UI.el('div', { className: 'local-pick-head' }, headCells);
       var list = UI.el('div', { className: 'local-pick-list', tabindex: '0' });
+      var nameInput = null;
+      var nameRow = null;
+      if (mode === 'save') {
+        nameInput = UI.el('input', { className: 'input local-pick-name mono', type: 'text', spellcheck: 'false', value: opts.defaultName ? sanitizeLocalFileName(opts.defaultName) : '', placeholder: '输入文件名' });
+        nameRow = UI.el('div', { className: 'local-pick-namebar' }, [
+          UI.el('span', { className: 'local-pick-name-label', text: '文件名' }),
+          nameInput
+        ]);
+      }
       var cancelBtn = UI.el('button', { className: 'btn', type: 'button', text: '取消' });
-      var okBtn = UI.el('button', { className: 'btn btn-primary', type: 'button', text: '上传所选', disabled: true });
-      var body = UI.el('div', { className: 'local-pick' }, [pathbar, shortcuts, listHead, list]);
+      var okLabel = isUpload ? '上传所选' : (opts.confirmText || (mode === 'save' ? '保存' : '选择此文件夹'));
+      var okBtn = UI.el('button', { className: 'btn btn-primary', type: 'button', text: okLabel, disabled: isUpload });
+      var bodyChildren = [pathbar, shortcuts];
+      if (nameRow) bodyChildren.push(nameRow);
+      bodyChildren.push(listHead, list);
+      var body = UI.el('div', { className: 'local-pick' + (isUpload ? '' : ' local-pick-no-check') }, bodyChildren);
 
       function updateUi() {
-        var count = selected.size;
-        okBtn.disabled = count === 0;
-        okBtn.textContent = count > 0 ? '上传所选 (' + count + ')' : '上传所选';
-        selectAll.disabled = loading || !entries.length;
-        var all = entries.length > 0 && entries.every(function (e) { return selected.has(e.path); });
-        selectAll.checked = all;
-        selectAll.indeterminate = !all && entries.some(function (e) { return selected.has(e.path); });
+        if (isUpload) {
+          var count = selected.size;
+          okBtn.disabled = count === 0;
+          okBtn.textContent = count > 0 ? '上传所选 (' + count + ')' : '上传所选';
+          selectAll.disabled = loading || !entries.length;
+          var all = entries.length > 0 && entries.every(function (e) { return selected.has(e.path); });
+          selectAll.checked = all;
+          selectAll.indeterminate = !all && entries.some(function (e) { return selected.has(e.path); });
+        } else {
+          okBtn.disabled = loading || !!loadErr || !current;
+        }
         upBtn.disabled = loading || !parent;
         refreshBtn.disabled = loading;
+        if (nameInput) nameInput.disabled = loading;
       }
 
       function renderShortcuts() {
         shortcuts.innerHTML = '';
-        var items = [];
-        var app = window.App || {};
-        (app.shortcuts || []).forEach(function (s) { if (s && s.path) items.push({ name: s.name, path: s.path }); });
-        roots.forEach(function (r) {
-          if (!r || !r.path) return;
-          if (!items.some(function (x) { return x.path === r.path; })) items.push({ name: r.name, path: r.path });
-        });
+        var items = buildLocalShortcutItems(roots);
         items.forEach(function (s) {
-          var b = UI.el('button', { className: 'local-pick-chip', type: 'button', text: s.name, title: s.path });
+          var b = UI.el('button', {
+            className: 'local-pick-chip' + (s.recent ? ' is-recent' : ''),
+            type: 'button',
+            text: s.name,
+            title: s.recent ? ('最近使用：' + s.path) : s.path
+          });
           b.addEventListener('click', function () { load(s.path); });
           shortcuts.appendChild(b);
         });
@@ -104,6 +214,18 @@
         }
         var frag = document.createDocumentFragment();
         entries.forEach(function (item) {
+          if (!isUpload) {
+            var fileRow = UI.el('div', {
+              className: 'local-pick-row' + (item.isDir ? ' is-dir' : ' is-file'),
+              dataset: { path: item.path }
+            });
+            var fileIcon = UI.el('span', { className: 'ficon ' + (item.isSymlink ? 'ficon-link' : (item.isDir ? 'ficon-dir' : 'ficon-file')) });
+            fileRow.appendChild(UI.el('span', { className: 'cell-name' }, [fileIcon, UI.el('span', { className: 'file-name', text: item.name, title: item.path })]));
+            fileRow.appendChild(UI.el('span', { className: 'cell-size', text: item.isDir ? '—' : fmtSize(item.size) }));
+            fileRow.appendChild(UI.el('span', { className: 'cell-mtime', text: UI.fmtTime(item.mtime) }));
+            frag.appendChild(fileRow);
+            return;
+          }
           var on = selected.has(item.path);
           var row = UI.el('div', {
             className: 'local-pick-row' + (item.isDir ? ' is-dir' : '') + (on ? ' selected' : ''),
@@ -135,7 +257,7 @@
         if (my !== token) return;
         loading = false;
         if (!res || !res.ok) {
-          var home = window.App && window.App.appInfo && window.App.appInfo.home;
+          var home = localHome();
           if (home && dir && dir !== home) { current = home; load(home); return; }
           loadErr = (res && res.error && res.error.message) || '读取本地目录失败';
           renderList();
@@ -147,19 +269,42 @@
         roots = Array.isArray(d.roots) ? d.roots : [];
         entries = Array.isArray(d.entries) ? d.entries : [];
         selected.clear();
-        if (window.App) window.App.lastLocalPickDir = current;
+        if (window.App && isUpload) window.App.lastLocalPickDir = current;
         renderShortcuts();
         renderList();
       }
 
-      cancelBtn.addEventListener('click', function () { m.close(); });
-      okBtn.addEventListener('click', function () {
-        if (!selected.size) return;
+      function submit() {
+        if (isUpload) {
+          if (!selected.size) return;
+          settled = true;
+          var paths = Array.from(selected);
+          var dirToRemember = current;
+          m.close();
+          rememberLocalPath(dirToRemember, false).then(function () { resolve(paths); });
+          return;
+        }
+        if (loading || loadErr || !current) return;
+        var result;
+        if (mode === 'save') {
+          var name = nameInput ? nameInput.value.trim() : '';
+          if (!isValidLocalFileName(name)) {
+            UI.toast('请输入有效的文件名', 'error');
+            if (nameInput) nameInput.focus();
+            return;
+          }
+          result = { dir: current, name: name };
+        } else {
+          result = { dir: current };
+        }
         settled = true;
-        var paths = Array.from(selected);
+        if (window.App) window.App.lastDownloadDir = current;
         m.close();
-        resolve(paths);
-      });
+        rememberLocalPath(current, true).then(function () { resolve(result); });
+      }
+
+      cancelBtn.addEventListener('click', function () { m.close(); });
+      okBtn.addEventListener('click', submit);
       upBtn.addEventListener('click', function () { if (parent) load(parent); });
       refreshBtn.addEventListener('click', function () { load(current); });
       pathInput.addEventListener('keydown', function (e) {
@@ -172,26 +317,37 @@
           pathInput.value = current || '';
         }
       });
-      selectAll.addEventListener('change', function () {
-        if (selectAll.checked) entries.forEach(function (e2) { selected.add(e2.path); });
-        else selected.clear();
-        renderList();
-      });
-      list.addEventListener('change', function (e) {
-        if (!e.target.classList || !e.target.classList.contains('local-pick-check')) return;
-        var row = e.target.closest ? e.target.closest('.local-pick-row') : null;
-        if (!row) return;
-        if (e.target.checked) selected.add(row.dataset.path);
-        else selected.delete(row.dataset.path);
-        row.classList.toggle('selected', e.target.checked);
-        updateUi();
-      });
+      if (nameInput) {
+        nameInput.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter') { e.preventDefault(); submit(); }
+        });
+      }
+      if (isUpload) {
+        selectAll.addEventListener('change', function () {
+          if (selectAll.checked) entries.forEach(function (e2) { selected.add(e2.path); });
+          else selected.clear();
+          renderList();
+        });
+        list.addEventListener('change', function (e) {
+          if (!e.target.classList || !e.target.classList.contains('local-pick-check')) return;
+          var row = e.target.closest ? e.target.closest('.local-pick-row') : null;
+          if (!row) return;
+          if (e.target.checked) selected.add(row.dataset.path);
+          else selected.delete(row.dataset.path);
+          row.classList.toggle('selected', e.target.checked);
+          updateUi();
+        });
+      }
       list.addEventListener('click', function (e) {
-        if (e.target.closest && (e.target.closest('.cell-chk') || e.target.closest('.local-pick-check'))) return;
+        if (isUpload && e.target.closest && (e.target.closest('.cell-chk') || e.target.closest('.local-pick-check'))) return;
         var row = e.target.closest ? e.target.closest('.local-pick-row') : null;
         if (!row) return;
         var item = localEntry(entries, row.dataset.path);
         if (!item) return;
+        if (!isUpload) {
+          if (item.isDir) load(item.path);
+          return;
+        }
         if (item.isDir) { load(item.path); return; }
         if (selected.has(item.path)) selected.delete(item.path);
         else selected.add(item.path);
@@ -201,8 +357,9 @@
         updateUi();
       });
 
+      var title = opts.title || (isUpload ? ('上传到 ' + (opts.targetDir || '/')) : (mode === 'save' ? '选择保存位置' : '选择本地文件夹'));
       m = UI.showModal({
-        title: '上传到 ' + (targetDir || '/'),
+        title: title,
         content: body,
         footer: [cancelBtn, okBtn],
         className: 'modal-local-pick',
@@ -211,6 +368,15 @@
         }
       });
       load(current);
+    });
+  }
+
+  function pickLocalSources(targetDir) {
+    var app = window.App || {};
+    return openLocalPicker({
+      mode: 'upload',
+      title: '上传到 ' + (targetDir || '/'),
+      startDir: app.lastLocalPickDir || localHome()
     });
   }
 
@@ -376,7 +542,7 @@
       onSessionReady: typeof options.onSessionReady === 'function' ? options.onSessionReady : null,
       requiresVault: !!options.requiresVault ||
         !!(connection && (connection.inVault || connection.requiresVault)) ||
-        !!(app && typeof app.connectionNeedsVaultById === 'function' && connId && app.connectionNeedsVaultById(connId)),
+        !!(this.app && typeof this.app.connectionNeedsVaultById === 'function' && connId && this.app.connectionNeedsVaultById(connId)),
       sftpId: null,
       online: false,
       connecting: false,
@@ -683,37 +849,33 @@
     if (this._blockIfVaultLocked(tab)) return;
     if (!tab.online) { UI.toast('远程连接尚未就绪', 'info'); return; }
     if (item.isSymlink) { UI.toast('符号链接暂不支持下载', 'info'); return; }
+    var app = window.App || {};
+    var startDir = app.lastDownloadDir || localHome();
     if (item.isDir) {
-      var res;
-      try {
-        res = await window.hterm.invoke('dialog:pick-folder', {
-          title: '选择保存“' + item.name + '”的本地文件夹'
-        });
-      } catch (e) {
-        res = { ok: false, error: { message: (e && e.message) || '打开文件夹选择窗口失败' } };
-      }
+      var res = await openLocalPicker({
+        mode: 'folder',
+        title: '选择保存“' + item.name + '”的本地文件夹',
+        startDir: startDir,
+        confirmText: '下载到此处'
+      });
       if (tab.disposed) return;
-      if (!res || !res.ok) { UI.toast((res && res.error && res.error.message) || '打开文件夹选择窗口失败', 'error'); return; }
-      var dir = res.data && res.data.path;
+      var dir = res && res.dir;
       if (!dir) return;
       this._addTransfer(tab, { type: 'download', sources: [item.path], targetDir: dir });
       return;
     }
     if (!item.isFile) { UI.toast('该文件类型暂不支持下载', 'info'); return; }
-    var saved;
-    try {
-      saved = await window.hterm.invoke('dialog:pick-save', {
-        title: '下载文件', defaultName: item.name
-      });
-    } catch (e) {
-      saved = { ok: false, error: { message: (e && e.message) || '打开保存窗口失败' } };
-    }
+    var saved = await openLocalPicker({
+      mode: 'save',
+      title: '下载文件',
+      startDir: startDir,
+      defaultName: item.name,
+      confirmText: '保存'
+    });
     if (tab.disposed) return;
-    if (!saved || !saved.ok) { UI.toast((saved && saved.error && saved.error.message) || '打开保存窗口失败', 'error'); return; }
-    var savePath = saved.data && saved.data.path;
-    if (!savePath) return;
+    if (!saved || !saved.dir) return;
     this._addTransfer(tab, {
-      type: 'download', sources: [item.path], targetFile: savePath
+      type: 'download', sources: [item.path], targetDir: saved.dir, targetName: saved.name
     });
   };
 
@@ -795,15 +957,15 @@
     var st = tab.paneStates.remote;
     var paths = this._visibleEntries(tab).filter(function (e) { return st.selected.has(e.path); }).map(function (e) { return e.path; });
     if (!paths.length) { UI.toast('请先勾选或点击选择要下载的文件或文件夹', 'info'); return; }
-    var res;
-    try {
-      res = await window.hterm.invoke('dialog:pick-folder', { title: '选择保存所选项目的本地文件夹' });
-    } catch (e) {
-      res = { ok: false, error: { message: (e && e.message) || '打开文件夹选择窗口失败' } };
-    }
+    var app = window.App || {};
+    var res = await openLocalPicker({
+      mode: 'folder',
+      title: '选择保存所选项目的本地文件夹',
+      startDir: app.lastDownloadDir || localHome(),
+      confirmText: '下载到此处'
+    });
     if (tab.disposed) return;
-    if (!res || !res.ok) { UI.toast((res && res.error && res.error.message) || '打开文件夹选择窗口失败', 'error'); return; }
-    var dir = res.data && res.data.path;
+    var dir = res && res.dir;
     if (!dir) return;
     this._addTransfer(tab, { type: 'download', sources: paths, targetDir: dir });
     st.selected.clear();

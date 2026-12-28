@@ -15,6 +15,7 @@ const ctx = {
   APP_NAME: APP_NAME,
   GITHUB_URL: GITHUB_URL,
   lastDownloadDir: '',
+  recentLocalPaths: [],
   minimalMode: false,
   theme: 'dark',
   sshProtocolEnabled: false,

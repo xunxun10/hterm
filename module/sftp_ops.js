@@ -136,9 +136,10 @@ async function list(sftp, dirPath) {
   return { path: target, entries: out };
 }
 
-async function mkdir(sftp, p) {
+async function mkdir(sftp, p, mode) {
   try {
-    await sftpCall(sftp, 'mkdir', [p]);
+    if (mode === undefined) await sftpCall(sftp, 'mkdir', [p]);
+    else await sftpCall(sftp, 'mkdir', [p, { mode: mode }]);
   } catch (e) {
     throw sftpError(e, '创建目录');
   }
@@ -182,6 +183,14 @@ async function utimes(sftp, p, atimeMs, mtimeMs) {
   } catch (e) {}
 }
 
+/** 一次 SETSTAT 同时写入权限和时间，避免每个文件多一次往返 */
+async function setstat(sftp, p, mode, mtimeMs) {
+  try {
+    var mt = Math.floor((mtimeMs || Date.now()) / 1000);
+    await sftpCall(sftp, 'setstat', [p, { mode: mode, atime: mt, mtime: mt }]);
+  } catch (e) {}
+}
+
 /** 递归删除：符号链接只删除链接自身，不进入目标目录 */
 async function removeRecursive(sftp, p, shouldCancel) {
   var info = await lstat(sftp, p);
@@ -212,7 +221,7 @@ async function ensureDir(sftp, dirPath) {
     } catch (e) {
       if (e.code !== 'SFTP_NOT_FOUND') throw e;
       try {
-        await mkdir(sftp, cur);
+        await mkdir(sftp, cur, 0o755);
       } catch (e2) {
         // 并发创建时可能已存在
         try {
@@ -227,6 +236,6 @@ async function ensureDir(sftp, dirPath) {
 
 module.exports = {
   sftpCall, sftpError, statToInfo, isDir, isSymlink, isFile,
-  realpath, stat, lstat, list, mkdir, rename, unlink, rmdir, chmod, utimes,
+  realpath, stat, lstat, list, mkdir, rename, unlink, rmdir, chmod, utimes, setstat,
   removeRecursive, ensureDir
 };

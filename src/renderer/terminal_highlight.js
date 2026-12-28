@@ -14,8 +14,8 @@
 
   var PALETTES = {
     dark: {
-      green: '#4ade80', cyan: '#22d3ee', blue: '#60a5fa', yellow: '#fbbf24',
-      red: '#f87171', magenta: '#c084fc', dim: '#94a3b8'
+      green: '#98c379', cyan: '#56b6c2', blue: '#61afef', yellow: '#e5c07b',
+      red: '#e06c75', magenta: '#c678dd', dim: '#8b95a5'
     },
     light: {
       green: '#15803d', cyan: '#0e7490', blue: '#1d4ed8', yellow: '#a16207',

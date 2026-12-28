@@ -14,6 +14,7 @@
     var debounce = ctx.debounce;
 
     var openTerminal = ctx.openTerminal;
+    var openConnection = ctx.openConnection;
     var openConnectionDialog = ctx.openConnectionDialog;
     var openSecurityModal = ctx.openSecurityModal;
     var connProtocol = ctx.connProtocol;
@@ -135,7 +136,14 @@
           actions.push(el('button', { className: 'btn btn-sm btn-primary-ghost', type: 'button', text: '桌面', onclick: function () { App.openRdpConnection(c); } }));
         }
         actions.push(el('button', { className: 'icon-btn', type: 'button', title: '编辑连接', text: '✎', onclick: function () { openConnectionDialog(c); } }));
-        list.appendChild(el('div', { className: 'recent-item' }, [
+        list.appendChild(el('div', {
+          className: 'recent-item',
+          title: '点击打开连接',
+          onclick: function (e) {
+            if (e.target && e.target.closest && e.target.closest('button')) return;
+            openConnection(c);
+          }
+        }, [
           el('div', { className: 'recent-main' }, [
             el('div', { className: 'recent-name' }, [
               el('span', { className: 'proto-chip proto-' + proto, text: protocolLabel(c) }),

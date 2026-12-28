@@ -13,6 +13,13 @@ const MyLog = require('../util/my_log');
 const fsp = fs.promises;
 const MODE_DIR = 0o040000;
 
+// SFTP 请求支持流水线：单文件多块并发 + 多文件并发，避免每个 32KB 块都等待一次网络往返
+const SFTP_CHUNK_SIZE = 32 * 1024;
+const SFTP_FILE_CONCURRENCY = 8;
+const SFTP_CHUNK_CONCURRENCY_SMALL = 16;
+const SFTP_CHUNK_CONCURRENCY_LARGE = 64;
+const SCAN_PROBE_CONCURRENCY = 32;
+
 function isCanceled(job) {
   return !!(job && job.cancelRequested);
 }
@@ -22,6 +29,85 @@ function throwIfCanceled(job) {
 }
 
 function nowMs() { return Date.now(); }
+
+/** 本地文件上传到远端时使用的权限：Windows 没有 POSIX 权限位，统一按 0644 处理 */
+function localUploadMode(st) {
+  if (process.platform === 'win32') return 0o644;
+  return (st && st.mode ? (st.mode & 0o777) : 0) || 0o644;
+}
+
+function sftpOpen(sftp, p, flags, mode) {
+  return new Promise(function (resolve, reject) {
+    try {
+      sftp.open(p, flags, mode, function (err, handle) {
+        if (err) reject(err); else resolve(handle);
+      });
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+
+function sftpCloseStrict(sftp, handle) {
+  return new Promise(function (resolve, reject) {
+    try {
+      sftp.close(handle, function (err) {
+        if (err) reject(err); else resolve();
+      });
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+
+function sftpCloseQuiet(sftp, handle) {
+  if (!handle) return Promise.resolve();
+  return new Promise(function (resolve) {
+    var done = false;
+    var timer = setTimeout(function () {
+      if (!done) { done = true; resolve(); }
+    }, 1500);
+    function finish() {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve();
+    }
+    try {
+      sftp.close(handle, finish);
+    } catch (e) {
+      finish();
+    }
+  });
+}
+
+async function readLocalChunk(handle, position, length) {
+  var buf = Buffer.allocUnsafe(length);
+  var filled = 0;
+  while (filled < length) {
+    var res = await handle.read(buf, filled, length - filled, position + filled);
+    if (!res.bytesRead) break;
+    filled += res.bytesRead;
+  }
+  return filled === length ? buf : buf.subarray(0, filled);
+}
+
+async function writeLocalAt(handle, buffer, length, position) {
+  var written = 0;
+  while (written < length) {
+    var res = await handle.write(buffer, written, length - written, position + written);
+    if (!res.bytesWritten) throw new Error('写入本地文件失败');
+    written += res.bytesWritten;
+  }
+}
+
+/** 分批并发执行，每批最多 limit 个任务，用于批量探测远端路径 */
+async function runBatches(items, limit, worker) {
+  for (var i = 0; i < items.length; i += limit) {
+    var batch = items.slice(i, i + limit);
+    await Promise.all(batch.map(worker));
+  }
+}
 
 class TransferQueue {
   constructor(options) {
@@ -145,6 +231,10 @@ class TransferQueue {
       _sftpId: null,
       _sftp: null,
       _activeStreams: [],
+      _ensuredDirs: null,
+      _dirPending: null,
+      _uploadProbeCache: null,
+      _chunkConcurrency: SFTP_CHUNK_CONCURRENCY_SMALL,
       _conflictResolve: null,
       _lastEmit: 0,
       _speedStart: 0,
@@ -244,6 +334,10 @@ class TransferQueue {
 
       job.status = 'scanning';
       job._phase = 'scanning';
+      job._ensuredDirs = new Set();
+      job._dirPending = new Map();
+      job._uploadProbeCache = new Map();
+      job.doneBytes = 0;
       this._forceEmit(job);
       var entries = [];
       if (job.type === 'upload') {
@@ -254,25 +348,23 @@ class TransferQueue {
       throwIfCanceled(job);
       job.filesTotal = entries.filter(function (e) { return e.kind === 'file'; }).length;
       job.totalBytes = entries.reduce(function (sum, e) { return sum + (e.kind === 'file' ? e.size : 0); }, 0);
+      job._chunkConcurrency = job.filesTotal <= 2 ? SFTP_CHUNK_CONCURRENCY_LARGE : SFTP_CHUNK_CONCURRENCY_SMALL;
       job.status = 'running';
       job._phase = 'running';
       job._speedStart = nowMs();
       job._speedTime = job._speedStart;
       this._forceEmit(job);
 
-      for (var i = 0; i < entries.length; i++) {
+      // 先创建目录，再并发传输文件，避免文件写入时父目录尚未就绪
+      for (var d = 0; d < entries.length; d++) {
+        var de = entries[d];
+        if (de.kind !== 'dir') continue;
         throwIfCanceled(job);
-        var e = entries[i];
-        job.currentFile = e.displayName || (e.kind === 'dir' ? pu.rbasename(e.dst) : path.basename(e.dst));
+        job.currentFile = de.displayName || pu.rbasename(de.dst);
         this._throttleEmit(job);
-        if (e.kind === 'dir') {
-          await this._execDir(job, e);
-        } else {
-          await this._execFile(job, e);
-          job.filesDone++;
-        }
-        this._throttleEmit(job);
+        await this._execDir(job, de);
       }
+      await this._runFiles(job, entries.filter(function (e) { return e.kind === 'file'; }));
       if (job.filesTotal === 0 && entries.length === 0) {
         job.totalBytes = 0;
       }
@@ -306,8 +398,55 @@ class TransferQueue {
     var arr = job._activeStreams || [];
     job._activeStreams = [];
     arr.forEach(function (s) {
-      try { s.destroy(); } catch (e) {}
+      try { if (s && typeof s.destroy === 'function') s.destroy(); } catch (e) {}
     });
+  }
+
+  _removeActiveStream(job, controller) {
+    if (!controller || !Array.isArray(job._activeStreams)) return;
+    var idx = job._activeStreams.indexOf(controller);
+    if (idx >= 0) job._activeStreams.splice(idx, 1);
+  }
+
+  async _runFiles(job, files) {
+    if (!files.length) return;
+    var self = this;
+    var next = 0;
+    var failed = false;
+    var firstErr = null;
+    var workerCount = Math.min(SFTP_FILE_CONCURRENCY, files.length);
+    var workers = [];
+    for (var w = 0; w < workerCount; w++) {
+      workers.push((async function () {
+        while (true) {
+          if (failed) return;
+          throwIfCanceled(job);
+          var idx = next++;
+          if (idx >= files.length) return;
+          var entry = files[idx];
+          job.currentFile = entry.displayName || path.basename(entry.dst);
+          self._throttleEmit(job);
+          try {
+            await self._execFile(job, entry);
+            job.filesDone++;
+            self._throttleEmit(job);
+          } catch (err) {
+            if (!failed) {
+              failed = true;
+              firstErr = err;
+              self._destroyStreams(job);
+            }
+            throw err;
+          }
+        }
+      })());
+    }
+    var results = await Promise.allSettled(workers);
+    if (failed) throw firstErr;
+    throwIfCanceled(job);
+    for (var i = 0; i < results.length; i++) {
+      if (results[i].status === 'rejected') throw results[i].reason;
+    }
   }
 
   // ==================== 路径探测与冲突处理 ====================
@@ -320,6 +459,34 @@ class TransferQueue {
       if (e.code === 'SFTP_NOT_FOUND') return { exists: false };
       throw e;
     }
+  }
+
+  /** 并行预取一批目标路径的远端 lstat，后续仍按顺序处理冲突询问 */
+  async _prefetchUploadProbes(job, sftp, paths) {
+    if (!paths || !paths.length) return;
+    var self = this;
+    var cache = job._uploadProbeCache;
+    var pending = [];
+    for (var i = 0; i < paths.length; i++) {
+      if (!cache.has(paths[i])) pending.push(paths[i]);
+    }
+    for (var start = 0; start < pending.length; start += SCAN_PROBE_CONCURRENCY) {
+      throwIfCanceled(job);
+      var batch = pending.slice(start, start + SCAN_PROBE_CONCURRENCY);
+      batch.forEach(function (p) {
+        cache.set(p, self._probeUpload(job, sftp, p));
+      });
+      await Promise.all(batch.map(function (p) {
+        return cache.get(p).catch(function () {});
+      }));
+    }
+  }
+
+  async _probeUploadCached(job, sftp, p) {
+    if (job._uploadProbeCache && job._uploadProbeCache.has(p)) {
+      return await job._uploadProbeCache.get(p);
+    }
+    return await this._probeUpload(job, sftp, p);
   }
 
   async _probeDownload(job, p) {
@@ -390,7 +557,7 @@ class TransferQueue {
    */
   async _resolveTarget(job, sftp, proposed, isDirEntry, kindLabel) {
     var existsInfo = (job.type === 'upload')
-      ? await this._probeUpload(job, sftp, proposed)
+      ? await this._probeUploadCached(job, sftp, proposed)
       : await this._probeDownload(job, proposed);
     var conflict = existsInfo.exists || this._reservedHas(job, proposed);
     if (!conflict) return { dest: proposed, skip: false, replace: false };
@@ -413,7 +580,7 @@ class TransferQueue {
       var candidateName = pu.dedupeName(base, i);
       var candidate = job.type === 'upload' ? pu.rjoin(parent, candidateName) : path.join(parent, candidateName);
       var info2 = (job.type === 'upload')
-        ? await this._probeUpload(job, sftp, candidate)
+        ? await this._probeUploadCached(job, sftp, candidate)
         : await this._probeDownload(job, candidate);
       if (!info2.exists && !this._reservedHas(job, candidate)) {
         return { dest: candidate, skip: false, replace: false };
@@ -426,6 +593,7 @@ class TransferQueue {
 
   async _scanUpload(job, sftp, entries) {
     job._reserved = new Set();
+    var staged = [];
     for (var i = 0; i < job.sources.length; i++) {
       throwIfCanceled(job);
       var src = path.resolve(String(job.sources[i]));
@@ -441,12 +609,20 @@ class TransferQueue {
         job.skippedSymlinks++;
         continue;
       }
-      if (st.isDirectory()) {
-        await this._scanUploadDir(job, sftp, src, proposed, entries);
-      } else if (st.isFile()) {
-        await this._scanUploadFile(job, sftp, src, proposed, st, entries);
+      if (st.isDirectory() || st.isFile()) {
+        staged.push({ src: src, proposed: proposed, st: st, isDir: st.isDirectory() });
       } else {
         job.skippedSymlinks++;
+      }
+    }
+    await this._prefetchUploadProbes(job, sftp, staged.map(function (x) { return x.proposed; }));
+    for (var j = 0; j < staged.length; j++) {
+      throwIfCanceled(job);
+      var it = staged[j];
+      if (it.isDir) {
+        await this._scanUploadDir(job, sftp, it.src, it.proposed, entries);
+      } else {
+        await this._scanUploadFile(job, sftp, it.src, it.proposed, it.st, entries);
       }
     }
   }
@@ -468,6 +644,7 @@ class TransferQueue {
       throw new AppError('TRANSFER_FAILED', '读取本地目录失败: ' + srcDir + ' (' + e.message + ')');
     }
     items.sort(function (a, b) { return a.name.localeCompare(b.name, 'zh-CN'); });
+    var staged = [];
     for (var i = 0; i < items.length; i++) {
       throwIfCanceled(job);
       var item = items[i];
@@ -479,12 +656,20 @@ class TransferQueue {
         job.skippedSymlinks++;
         continue;
       }
-      if (st.isDirectory()) {
-        await this._scanUploadDir(job, sftp, srcPath, dstPath, entries);
-      } else if (st.isFile()) {
-        await this._scanUploadFile(job, sftp, srcPath, dstPath, st, entries, true);
+      if (st.isDirectory() || st.isFile()) {
+        staged.push({ src: srcPath, dst: dstPath, st: st, isDir: st.isDirectory() });
       } else {
         job.skippedSymlinks++;
+      }
+    }
+    await this._prefetchUploadProbes(job, sftp, staged.map(function (x) { return x.dst; }));
+    for (var j = 0; j < staged.length; j++) {
+      throwIfCanceled(job);
+      var child = staged[j];
+      if (child.isDir) {
+        await this._scanUploadDir(job, sftp, child.src, child.dst, entries);
+      } else {
+        await this._scanUploadFile(job, sftp, child.src, child.dst, child.st, entries, true);
       }
     }
   }
@@ -495,7 +680,7 @@ class TransferQueue {
     this._reserve(job, res.dest);
     entries.push({
       kind: 'file', src: src, dst: res.dest, size: Number(st.size) || 0,
-      mtime: st.mtimeMs || Date.now(), mode: (st.mode & 0o777) || 0o644,
+      mtime: st.mtimeMs || Date.now(), mode: localUploadMode(st),
       replace: res.replace, displayName: pu.rbasename(res.dest)
     });
   }
@@ -539,17 +724,29 @@ class TransferQueue {
     this._reserve(job, destDir);
     entries.push({ kind: 'dir', src: srcDir, dst: destDir, replace: res.replace, displayName: path.basename(destDir), mode: 0o755 });
     var list = await ops.list(sftp, srcDir);
+    var infos = new Map();
+    await runBatches(list.entries, SCAN_PROBE_CONCURRENCY, async function (item) {
+      if (isCanceled(job)) return;
+      var childPath = pu.rjoin(srcDir, item.name);
+      try {
+        infos.set(childPath, { st: await ops.lstat(sftp, childPath) });
+      } catch (e) {
+        infos.set(childPath, { error: e });
+      }
+    });
     for (var i = 0; i < list.entries.length; i++) {
       throwIfCanceled(job);
       var item = list.entries[i];
       var childSrc = pu.rjoin(srcDir, item.name);
       var childName = pu.safeLocalName(item.name, process.platform === 'win32');
       var childDst = path.join(destDir, childName);
-      var st;
-      try { st = await ops.lstat(sftp, childSrc); } catch (e) {
-        if (e.code === 'SFTP_NOT_FOUND') continue;
-        throw e;
+      var info = infos.get(childSrc);
+      if (!info) continue;
+      if (info.error) {
+        if (info.error.code === 'SFTP_NOT_FOUND') continue;
+        throw info.error;
       }
+      var st = info.st;
       if (st.isSymlink) {
         job.skippedSymlinks++;
         continue;
@@ -584,7 +781,7 @@ class TransferQueue {
           if (e.code === 'SFTP_NOT_FOUND') {} else throw e;
         }
       }
-      await ops.ensureDir(sftp, entry.dst);
+      await this._ensureRemoteDir(job, sftp, entry.dst);
     } else {
       if (entry.replace) {
         try { await fsp.rm(entry.dst, { recursive: true, force: true }); } catch (e) { throw localFs.localError(e, '替换本地目标'); }
@@ -593,47 +790,98 @@ class TransferQueue {
     }
   }
 
+  /** 缓存已确认存在的远端目录，避免每个文件重复逐级 lstat */
+  async _ensureRemoteDir(job, sftp, dirPath) {
+    var p = dirPath || '';
+    if (!p || p === '/' || p === '.') return;
+    if (!job._ensuredDirs) job._ensuredDirs = new Set();
+    if (!job._dirPending) job._dirPending = new Map();
+    if (job._ensuredDirs.has(p)) return;
+    var pending = job._dirPending.get(p);
+    if (pending) return pending;
+    var self = this;
+    var task = (async function () {
+      var parent = path.posix.dirname(p);
+      if (parent && parent !== p && parent !== '.') await self._ensureRemoteDir(job, sftp, parent);
+      throwIfCanceled(job);
+      try {
+        var st = await ops.lstat(sftp, p);
+        if (!st.isDir) throw new AppError('SFTP_NOT_DIR', '路径不是目录: ' + p);
+      } catch (e) {
+        if (e.code !== 'SFTP_NOT_FOUND') throw e;
+        try {
+          await ops.mkdir(sftp, p, 0o755);
+        } catch (e2) {
+          try {
+            var st2 = await ops.lstat(sftp, p);
+            if (st2.isDir) { job._ensuredDirs.add(p); return; }
+          } catch (e3) {}
+          throw e2;
+        }
+      }
+      job._ensuredDirs.add(p);
+    })();
+    var tracked = task.then(function (v) {
+      job._dirPending.delete(p);
+      return v;
+    }, function (err) {
+      job._dirPending.delete(p);
+      throw err;
+    });
+    job._dirPending.set(p, tracked);
+    return tracked;
+  }
+
   async _execFile(job, entry) {
     throwIfCanceled(job);
-    var fileState = { bytes: 0, base: job.doneBytes };
+    var fileState = { bytes: 0 };
     job._fileState = fileState;
     if (job.type === 'upload') {
       await this._uploadOne(job, entry, fileState);
     } else {
       await this._downloadOne(job, entry, fileState);
     }
-    job.doneBytes = fileState.base + fileState.bytes;
   }
 
   async _uploadOne(job, entry, fileState) {
     var sftp = job._sftp;
     var dst = entry.dst;
     var parent = path.posix.dirname(dst);
-    await ops.ensureDir(sftp, parent);
+    throwIfCanceled(job);
+    await this._ensureRemoteDir(job, sftp, parent);
+    throwIfCanceled(job);
     if (entry.replace) {
       try { await ops.removeRecursive(sftp, dst, function () { return isCanceled(job); }); } catch (e) {
         if (e.code !== 'SFTP_NOT_FOUND') throw e;
       }
     }
     var tmp = pu.rjoin(parent, '.hterm-part-' + pu.safeTempSuffix());
-    var readStream = null;
-    var writeStream = null;
-    var closed = false;
+    var localHandle = null;
+    var remoteHandle = null;
+    var controller = null;
     try {
-      readStream = fs.createReadStream(entry.src);
-      writeStream = sftp.createWriteStream(tmp, { flags: 'w', mode: entry.mode || 0o644 });
-      job._activeStreams = [readStream, writeStream];
-      await this._pipeWithProgress(job, readStream, writeStream, fileState);
-      closed = true;
-      job._activeStreams = [];
+      localHandle = await fsp.open(entry.src, 'r');
+      var st = await localHandle.stat();
+      if (!st.isFile()) throw new Error('源文件不是普通文件');
       throwIfCanceled(job);
+      remoteHandle = await sftpOpen(sftp, tmp, 'w', entry.mode || 0o644);
+      throwIfCanceled(job);
+      controller = { destroy: function () {} };
+      job._activeStreams.push(controller);
+      await this._copyLocalToRemote(job, localHandle, sftp, remoteHandle, Number(st.size) || 0, fileState, controller);
+      this._removeActiveStream(job, controller);
+      controller = null;
+      throwIfCanceled(job);
+      await sftpCloseStrict(sftp, remoteHandle);
+      remoteHandle = null;
+      await localHandle.close();
+      localHandle = null;
       await this._replaceRenameRemote(sftp, tmp, dst);
-      await ops.chmod(sftp, dst, entry.mode || 0o644);
-      await ops.utimes(sftp, dst, entry.mtime, entry.mtime);
+      await ops.setstat(sftp, dst, entry.mode || 0o644, entry.mtime);
     } catch (e) {
-      if (readStream) { try { readStream.destroy(); } catch (err) {} }
-      if (writeStream) { try { writeStream.destroy(); } catch (err) {} }
-      job._activeStreams = [];
+      if (controller) { this._removeActiveStream(job, controller); controller = null; }
+      if (remoteHandle) { await sftpCloseQuiet(sftp, remoteHandle); remoteHandle = null; }
+      if (localHandle) { try { await localHandle.close(); } catch (err) {} localHandle = null; }
       try { await ops.unlink(sftp, tmp); } catch (err) {}
       if (isCanceled(job)) throw new AppError('CANCELED', '传输已取消');
       throw new AppError('TRANSFER_FAILED', '上传失败 (' + path.basename(entry.src) + '): ' + (e.message || e));
@@ -656,6 +904,7 @@ class TransferQueue {
   async _downloadOne(job, entry, fileState) {
     var sftp = job._sftp;
     var dst = entry.dst;
+    throwIfCanceled(job);
     await fs.promises.mkdir(path.dirname(dst), { recursive: true }).catch(function (e) {
       throw localFs.localError(e, '创建本地目录');
     });
@@ -663,15 +912,24 @@ class TransferQueue {
       try { await fsp.rm(dst, { recursive: true, force: true }); } catch (e) { throw localFs.localError(e, '替换本地目标'); }
     }
     var tmp = path.join(path.dirname(dst), '.hterm-part-' + pu.safeTempSuffix());
-    var readStream = null;
-    var writeStream = null;
+    var localHandle = null;
+    var remoteHandle = null;
+    var controller = null;
     try {
-      readStream = sftp.createReadStream(entry.src);
-      writeStream = fs.createWriteStream(tmp, { flags: 'w', mode: entry.mode || 0o644 });
-      job._activeStreams = [readStream, writeStream];
-      await this._pipeWithProgress(job, readStream, writeStream, fileState);
-      job._activeStreams = [];
+      remoteHandle = await sftpOpen(sftp, entry.src, 'r');
       throwIfCanceled(job);
+      localHandle = await fsp.open(tmp, 'w', entry.mode || 0o644);
+      throwIfCanceled(job);
+      controller = { destroy: function () {} };
+      job._activeStreams.push(controller);
+      await this._copyRemoteToLocal(job, sftp, remoteHandle, localHandle, Number(entry.size) || 0, fileState, controller);
+      this._removeActiveStream(job, controller);
+      controller = null;
+      throwIfCanceled(job);
+      await localHandle.close();
+      localHandle = null;
+      await sftpCloseStrict(sftp, remoteHandle);
+      remoteHandle = null;
       try {
         await fsp.rename(tmp, dst);
       } catch (e) {
@@ -681,50 +939,164 @@ class TransferQueue {
       try { await fsp.chmod(dst, entry.mode & 0o777); } catch (e) {}
       try { await fsp.utimes(dst, new Date(entry.mtime), new Date(entry.mtime)); } catch (e) {}
     } catch (e) {
-      if (readStream) { try { readStream.destroy(); } catch (err) {} }
-      if (writeStream) { try { writeStream.destroy(); } catch (err) {} }
-      job._activeStreams = [];
+      if (controller) { this._removeActiveStream(job, controller); controller = null; }
+      if (localHandle) { try { await localHandle.close(); } catch (err) {} localHandle = null; }
+      if (remoteHandle) { await sftpCloseQuiet(sftp, remoteHandle); remoteHandle = null; }
       try { await fsp.unlink(tmp); } catch (err) {}
       if (isCanceled(job)) throw new AppError('CANCELED', '传输已取消');
       throw new AppError('TRANSFER_FAILED', '下载失败 (' + pu.rbasename(entry.src) + '): ' + (e.message || e));
     }
   }
 
-  _pipeWithProgress(job, readable, writable, fileState) {
+  _copyLocalToRemote(job, localHandle, sftp, remoteHandle, fileSize, fileState, controller) {
     var self = this;
+    var limit = job._chunkConcurrency || SFTP_CHUNK_CONCURRENCY_SMALL;
     return new Promise(function (resolve, reject) {
       var settled = false;
-      function done(err) {
+      var aborted = false;
+      var inflight = 0;
+      var nextOffset = 0;
+      var eof = false;
+      function finish(err) {
         if (settled) return;
         settled = true;
         if (err) reject(err); else resolve();
       }
-      readable.on('data', function (chunk) {
-        if (job.cancelRequested) {
-          try { readable.destroy(); } catch (e) {}
-          try { writable.destroy(); } catch (e) {}
-          done(new AppError('CANCELED', '传输已取消'));
+      controller.destroy = function () {
+        if (aborted) return;
+        aborted = true;
+        finish(new AppError('CANCELED', '传输已取消'));
+      };
+      function schedule() {
+        if (settled || aborted) return;
+        if (isCanceled(job)) {
+          aborted = true;
+          finish(new AppError('CANCELED', '传输已取消'));
           return;
         }
-        fileState.bytes += chunk.length;
-        job.doneBytes = Math.min(job.totalBytes, fileState.base + fileState.bytes);
-        self._updateSpeed(job);
-        self._throttleEmit(job);
-      });
-      readable.on('error', function (err) {
-        try { writable.destroy(); } catch (e) {}
-        done(job.cancelRequested ? new AppError('CANCELED', '传输已取消') : err);
-      });
-      writable.on('error', function (err) {
-        try { readable.destroy(); } catch (e) {}
-        done(job.cancelRequested ? new AppError('CANCELED', '传输已取消') : err);
-      });
-      writable.on('close', function () {
-        if (job.cancelRequested) done(new AppError('CANCELED', '传输已取消'));
-        else done();
-      });
-      readable.pipe(writable);
+        if (eof && inflight === 0) { finish(); return; }
+        while (!eof && inflight < limit && nextOffset < fileSize) {
+          var offset = nextOffset;
+          var length = Math.min(SFTP_CHUNK_SIZE, fileSize - offset);
+          nextOffset += length;
+          inflight++;
+          (function (start, len) {
+            readLocalChunk(localHandle, start, len).then(function (chunk) {
+              if (settled || aborted) return;
+              if (!chunk.length) {
+                eof = true;
+                inflight--;
+                schedule();
+                return;
+              }
+              try {
+                sftp.write(remoteHandle, chunk, 0, chunk.length, start, function (err) {
+                  if (settled || aborted) return;
+                  if (err) { inflight--; finish(err); return; }
+                  inflight--;
+                  self._advanceProgress(job, fileState, chunk.length);
+                  schedule();
+                });
+              } catch (writeErr) {
+                inflight--;
+                finish(writeErr);
+              }
+            }, function (err) {
+              if (settled || aborted) return;
+              inflight--;
+              finish(err);
+            });
+          })(offset, length);
+        }
+        if (nextOffset >= fileSize && inflight === 0 && !eof) finish();
+      }
+      if (fileSize <= 0) { finish(); return; }
+      schedule();
     });
+  }
+
+  _copyRemoteToLocal(job, sftp, remoteHandle, localHandle, fileSize, fileState, controller) {
+    var self = this;
+    var limit = job._chunkConcurrency || SFTP_CHUNK_CONCURRENCY_SMALL;
+    return new Promise(function (resolve, reject) {
+      var settled = false;
+      var aborted = false;
+      var inflight = 0;
+      var nextOffset = 0;
+      var eof = false;
+      function finish(err) {
+        if (settled) return;
+        settled = true;
+        if (err) reject(err); else resolve();
+      }
+      controller.destroy = function () {
+        if (aborted) return;
+        aborted = true;
+        finish(new AppError('CANCELED', '传输已取消'));
+      };
+      function startChunk(offset, length) {
+        var buf = Buffer.allocUnsafe(length);
+        inflight++;
+        function request(filled) {
+          if (settled || aborted) return;
+          try {
+            sftp.read(remoteHandle, buf, filled, length - filled, offset + filled, function (err, bytesRead) {
+              if (settled || aborted) return;
+              if (err) { inflight--; finish(err); return; }
+              var n = Number(bytesRead) || 0;
+              filled += n;
+              if (n > 0 && filled < length) { request(filled); return; }
+              if (filled === 0) {
+                eof = true;
+                inflight--;
+                schedule();
+                return;
+              }
+              writeLocalAt(localHandle, buf, filled, offset).then(function () {
+                if (settled || aborted) return;
+                inflight--;
+                self._advanceProgress(job, fileState, filled);
+                schedule();
+              }, function (werr) {
+                if (settled || aborted) return;
+                inflight--;
+                finish(werr);
+              });
+            });
+          } catch (e) {
+            inflight--;
+            finish(e);
+          }
+        }
+        request(0);
+      }
+      function schedule() {
+        if (settled || aborted) return;
+        if (isCanceled(job)) {
+          aborted = true;
+          finish(new AppError('CANCELED', '传输已取消'));
+          return;
+        }
+        if (eof && inflight === 0) { finish(); return; }
+        while (!eof && inflight < limit && nextOffset < fileSize) {
+          var offset = nextOffset;
+          var length = Math.min(SFTP_CHUNK_SIZE, fileSize - offset);
+          nextOffset += length;
+          startChunk(offset, length);
+        }
+        if (nextOffset >= fileSize && inflight === 0 && !eof) finish();
+      }
+      if (fileSize <= 0) { finish(); return; }
+      schedule();
+    });
+  }
+
+  _advanceProgress(job, fileState, bytes) {
+    if (!bytes) return;
+    fileState.bytes += bytes;
+    job.doneBytes = Math.min(job.totalBytes, job.doneBytes + bytes);
+    this._updateSpeed(job);
+    this._throttleEmit(job);
   }
 
   _updateSpeed(job) {

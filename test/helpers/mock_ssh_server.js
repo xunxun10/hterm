@@ -52,6 +52,8 @@ class MockSshServer {
     this.ptyInfos = [];
     this.commands = [];
     this.execCommands = [];
+    this.mkdirs = [];
+    this.setstats = [];
     this.x11Requests = [];
     this.rejectX11 = !!opts.rejectX11;
     this.tcpipForwards = 0;
@@ -284,7 +286,11 @@ class MockSshServer {
       } catch (e) { sftp.status(reqid, STATUS_CODE.FAILURE); }
     });
     sftp.on('MKDIR', function (reqid, p, attrs) {
-      try { fs.mkdirSync(toLocal(p)); sftp.status(reqid, STATUS_CODE.OK); } catch (e) { fail(reqid, e); }
+      try {
+        self.mkdirs.push({ path: p, attrs: Object.assign({}, attrs || {}) });
+        fs.mkdirSync(toLocal(p));
+        sftp.status(reqid, STATUS_CODE.OK);
+      } catch (e) { fail(reqid, e); }
     });
     sftp.on('RMDIR', function (reqid, p) {
       try { fs.rmdirSync(toLocal(p)); sftp.status(reqid, STATUS_CODE.OK); } catch (e) { fail(reqid, e); }
@@ -297,6 +303,7 @@ class MockSshServer {
     });
     sftp.on('SETSTAT', function (reqid, p, attrs) {
       try {
+        self.setstats.push({ path: p, attrs: Object.assign({}, attrs) });
         if (attrs.mode !== undefined) fs.chmodSync(toLocal(p), attrs.mode & 0o777);
         if (attrs.mtime !== undefined) {
           var t = new Date(attrs.mtime * 1000);

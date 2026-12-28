@@ -9,7 +9,7 @@ function connect(target, options) {
   rfb.scaleViewport = options.scaleViewport !== false;
   rfb.clipViewport = false;
   rfb.focusOnClick = true;
-  rfb.background = options.background || '#0a1120';
+  rfb.background = options.background || '#282c34';
   if (options.viewOnly) rfb.viewOnly = true;
 
   function bind(name) {

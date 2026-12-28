@@ -162,8 +162,16 @@ test('SSH: 主机密钥校验、密码认证、交互终端与退出事件', asy
     });
     // 一次性密码可连接
     var again = await env.sessions.openTerm({ connectionId: 'c1', secret: { password: 'secret' } });
+    var closedP = env.hub.waitFor('ssh:status', function (d) {
+      return d.sessionId === again.sessionId && d.state === 'closed';
+    });
     env.sessions.closeTerm(again.termId);
     await env.hub.waitFor('term:exit', function (d) { return d.termId === again.termId; });
+    // 关闭终端标签后底层会话应立即释放并通知关闭（以便记录 ssh closed 日志）
+    await closedP;
+    assert.equal(env.sessions.sessions.has(again.sessionId), false);
+    assert.equal(env.sessions.terms.size, 0);
+    await waitForCondition(function () { return env.server.clients.size === 0; }, 3000);
   } finally {
     await env.cleanup();
   }
@@ -562,6 +570,41 @@ test('传输: 递归上传下载、冲突策略（重命名/询问覆盖/跳过�
     var removed = env.queue.clearFinished();
     assert.ok(removed.length >= 8);
     assert.equal(env.queue.list().length, 0);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('传输: 上传文件权限保持类 Unix 本地权限（含可执行位），Windows 默认 0644，目录 0755', async function () {
+  var env = await setup();
+  try {
+    await env.trust();
+    var localDir = path.join(env.dir, 'mode-dir');
+    fs.mkdirSync(localDir);
+    var localFile = path.join(localDir, 'mode.txt');
+    var execFile = path.join(localDir, 'run.sh');
+    fs.writeFileSync(localFile, 'mode check');
+    fs.writeFileSync(execFile, '#!/bin/sh\necho hi\n');
+    if (process.platform !== 'win32') {
+      fs.chmodSync(localFile, 0o640);
+      fs.chmodSync(execFile, 0o755);
+    }
+    var job = env.queue.addJob({ type: 'upload', connectionId: 'c1', targetDir: HOME, sources: [localDir], conflictPolicy: 'overwrite' });
+    var done = await jobDone(env, job.id);
+    assert.equal(done.status, 'done', done.error || '');
+    assert.equal(fs.readFileSync(path.join(env.server.home, 'mode-dir', 'mode.txt'), 'utf8'), 'mode check');
+    assert.equal(fs.readFileSync(path.join(env.server.home, 'mode-dir', 'run.sh'), 'utf8'), '#!/bin/sh\necho hi\n');
+    var calls = env.server.setstats.filter(function (s) { return s.path === HOME + '/mode-dir/mode.txt'; });
+    assert.ok(calls.length > 0, '上传完成后应设置远端文件权限与时间');
+    var expectedMode = process.platform === 'win32' ? 0o644 : 0o640;
+    assert.equal(calls[calls.length - 1].attrs.mode & 0o777, expectedMode);
+    assert.ok(calls[calls.length - 1].attrs.mtime > 0);
+    var execCalls = env.server.setstats.filter(function (s) { return s.path === HOME + '/mode-dir/run.sh'; });
+    assert.ok(execCalls.length > 0);
+    assert.equal(execCalls[execCalls.length - 1].attrs.mode & 0o777, process.platform === 'win32' ? 0o644 : 0o755);
+    var dirCalls = env.server.mkdirs.filter(function (m) { return m.path === HOME + '/mode-dir'; });
+    assert.ok(dirCalls.length > 0);
+    assert.equal(dirCalls[dirCalls.length - 1].attrs.mode & 0o777, 0o755);
   } finally {
     await env.cleanup();
   }

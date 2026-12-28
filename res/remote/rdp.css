@@ -1,9 +1,9 @@
 :root {
-  --bg: #0a1120;
-  --panel: #0e1a2f;
-  --border: #1d2d47;
-  --text: #dbe7f5;
-  --muted: #8ba0bb;
+  --bg: #282c34;
+  --panel: #21252b;
+  --border: #3e4451;
+  --text: #d7dce4;
+  --muted: #8c96a5;
   --accent: #2dd4bf;
   --danger: #f87171;
 }
@@ -51,7 +51,7 @@ html, body {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #64748b;
+  background: #7c8695;
   flex: 0 0 auto;
 }
 .rdp-dot.connecting { background: #fbbf24; }
@@ -84,12 +84,12 @@ html, body {
   padding: 0 10px;
   border-radius: 6px;
   border: 1px solid var(--border);
-  background: #13223a;
+  background: #2f343e;
   color: var(--text);
   font-size: 12px;
   cursor: pointer;
 }
-.rdp-btn:hover { background: #1a2d4b; border-color: #2b4468; }
+.rdp-btn:hover { background: #363c47; border-color: #4b5260; }
 .rdp-btn:active { transform: translateY(1px); }
 .rdp-btn-primary { background: #0f766e; border-color: #14b8a6; color: #f0fdfa; }
 .rdp-btn-primary:hover { background: #115e59; }
@@ -138,7 +138,7 @@ html, body {
   padding: 20px 22px;
   border-radius: 10px;
   border: 1px solid var(--border);
-  background: #0f1c31;
+  background: #2c313a;
   box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
 }
 

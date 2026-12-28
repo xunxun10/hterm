@@ -341,6 +341,7 @@ class SshSessionManager {
       jumpSessionId: jump ? jump.sessionId : '',
       jumpStream: null,
       parentHold: null,
+      everReady: false,
       baseShellPid: 0,
       nestedShellPid: 0,
       detectionTargetCache: null,
@@ -517,6 +518,7 @@ class SshSessionManager {
       }
       settled = true;
       session.state = 'ready';
+      session.everReady = true;
       session.lastError = null;
       MyLog.info('ssh ready', { sessionId: session.id, host: host, port: port, user: username });
       self.emit('ssh:status', { sessionId: session.id, connectionId: connectionId, state: 'ready' });
@@ -540,7 +542,8 @@ class SshSessionManager {
     });
 
     client.on('close', function () {
-      var wasReady = session.state === 'ready';
+      // 本地主动 closeSession 会先把 state 置为 closed，这里用 everReady 确保仍记录关闭日志并通知前端
+      var wasReady = session.state === 'ready' || !!session.everReady;
       session.state = 'closed';
       if (session.jumpStream) {
         var js = session.jumpStream;

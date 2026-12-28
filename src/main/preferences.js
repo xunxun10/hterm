@@ -8,6 +8,7 @@ const ctx = require('./shared');
 const MyLog = require('../../util/my_log');
 const WindowState = require('../../module/window_state');
 const GroupCollapse = require('../../module/group_collapse');
+const RecentPaths = require('../../module/recent_paths');
 const { extractSshLinks } = require('../../module/ssh_url');
 
 const { wrap, stringArg, AppError } = ctx;
@@ -37,6 +38,7 @@ function normalizeConnectionLastUsed(input) {
 
 function loadUiState() {
   ctx.lastDownloadDir = '';
+  ctx.recentLocalPaths = [];
   ctx.minimalMode = false;
   ctx.theme = 'dark';
   ctx.sshProtocolEnabled = false;
@@ -48,6 +50,7 @@ function loadUiState() {
     if (data && typeof data.lastDownloadDir === 'string' && data.lastDownloadDir.trim()) {
       ctx.lastDownloadDir = path.resolve(data.lastDownloadDir.trim());
     }
+    if (data) ctx.recentLocalPaths = RecentPaths.normalize(data.recentLocalPaths);
     if (data && data.minimalMode === true) ctx.minimalMode = true;
     if (data && data.theme === 'light') ctx.theme = 'light';
     if (data && data.sshProtocol === true) ctx.sshProtocolEnabled = true;
@@ -66,6 +69,7 @@ function saveUiState() {
   try {
     fs.writeFileSync(uiStatePath(), JSON.stringify({
       lastDownloadDir: ctx.lastDownloadDir,
+      recentLocalPaths: RecentPaths.normalize(ctx.recentLocalPaths),
       minimalMode: !!ctx.minimalMode,
       theme: ctx.theme,
       sshProtocol: !!ctx.sshProtocolEnabled,
@@ -196,6 +200,23 @@ function getLastDownloadDir() {
   return os.homedir();
 }
 
+function rememberLocalPath(dir) {
+  if (typeof dir !== 'string' || !dir.trim()) return ctx.recentLocalPaths.slice();
+  var resolved;
+  try {
+    resolved = path.resolve(dir.trim());
+    if (!fs.statSync(resolved).isDirectory()) return ctx.recentLocalPaths.slice();
+  } catch (e) {
+    return ctx.recentLocalPaths.slice();
+  }
+  var next = RecentPaths.add(ctx.recentLocalPaths, resolved);
+  if (JSON.stringify(next) !== JSON.stringify(ctx.recentLocalPaths)) {
+    ctx.recentLocalPaths = next;
+    saveUiState();
+  }
+  return ctx.recentLocalPaths.slice();
+}
+
 function rememberDownloadDir(dir) {
   if (!dir) return;
   var resolved = path.resolve(String(dir));
@@ -211,6 +232,7 @@ function rememberDownloadDir(dir) {
 wrap('ui:get', async function () {
   return {
     lastDownloadDir: getLastDownloadDir(),
+    recentLocalPaths: ctx.recentLocalPaths.slice(),
     minimalMode: !!ctx.minimalMode,
     theme: ctx.theme,
     sshProtocol: !!ctx.sshProtocolEnabled,
@@ -272,6 +294,7 @@ module.exports = {
   notifySshLinks: notifySshLinks,
   getLastDownloadDir: getLastDownloadDir,
   rememberDownloadDir: rememberDownloadDir,
+  rememberLocalPath: rememberLocalPath,
   setSshProtocolClient: setSshProtocolClient,
   isSshProtocolClient: isSshProtocolClient,
   sshProtocolClientArgs: sshProtocolClientArgs

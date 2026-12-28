@@ -40,12 +40,13 @@
 
   var TERMINAL_THEMES = {
     dark: {
-      background: '#0a1120', foreground: '#dbe7f5', cursor: '#5eead4', cursorAccent: '#0a1120',
-      selectionBackground: 'rgba(94, 234, 212, 0.28)',
-      black: '#0b1220', red: '#f87171', green: '#4ade80', yellow: '#fbbf24', blue: '#60a5fa',
-      magenta: '#c084fc', cyan: '#22d3ee', white: '#e2e8f0',
-      brightBlack: '#64748b', brightRed: '#fca5a5', brightGreen: '#86efac', brightYellow: '#fde68a',
-      brightBlue: '#93c5fd', brightMagenta: '#d8b4fe', brightCyan: '#67e8f9', brightWhite: '#f8fafc'
+      // One Dark 风格柔和深色：避免过暗背景 + 过亮前景的高对比刺激
+      background: '#282c34', foreground: '#c5ccd6', cursor: '#61afef', cursorAccent: '#282c34',
+      selectionBackground: 'rgba(97, 175, 239, 0.28)',
+      black: '#20242c', red: '#e06c75', green: '#98c379', yellow: '#e5c07b', blue: '#61afef',
+      magenta: '#c678dd', cyan: '#56b6c2', white: '#c5ccd6',
+      brightBlack: '#7f8a9b', brightRed: '#e06c75', brightGreen: '#98c379', brightYellow: '#e5c07b',
+      brightBlue: '#61afef', brightMagenta: '#c678dd', brightCyan: '#56b6c2', brightWhite: '#e6ebf2'
     },
     light: {
       background: '#f8fafc', foreground: '#1f2d45', cursor: '#0f9f8f', cursorAccent: '#f8fafc',

@@ -21,7 +21,7 @@ const { closeAllRdpSessions, cleanupRdpTempFiles } = require('./ipc_rdp');
 const PRE_VAULT_CHANNELS = {
   'app:info': true, 'local:shortcuts': true, 'ui:get': true,
   'ui:set-minimal': true, 'ui:set-theme': true, 'ui:set-collapsed-groups': true, 'ssh:take-pending': true,
-  'connections:mark-used': true
+  'connections:mark-used': true, 'local:remember-path': true
 };
 
 ipcMain.on('hterm:term-write', function (event, msg) {
