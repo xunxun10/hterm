@@ -112,7 +112,14 @@
           el('span', { text: '还没有保存的连接。点击“新建连接”开始。' })
         ]);
       }
+      var lastUsed = App.connectionLastUsed || {};
+      function usedTime(c) {
+        var ms = Date.parse(String(lastUsed[c.id] || ''));
+        return isFinite(ms) ? ms : 0;
+      }
       var recent = App.connections.slice().sort(function (a, b) {
+        var ua = usedTime(a), ub = usedTime(b);
+        if (ua !== ub) return ub - ua;
         return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
       }).slice(0, 6);
       var list = el('div', { className: 'recent-list' });

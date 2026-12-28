@@ -6,7 +6,7 @@ const { dialog } = require('electron');
 const ctx = require('./shared');
 const hostRange = require('../../module/host_range');
 const { safeLocalName } = require('../../util/path_util');
-const { rememberDownloadDir, getLastDownloadDir } = require('./preferences');
+const { rememberDownloadDir, getLastDownloadDir, saveUiState } = require('./preferences');
 
 const { wrap, stringArg, requireArray, ensureUnlocked, AppError } = ctx;
 
@@ -15,6 +15,15 @@ const { wrap, stringArg, requireArray, ensureUnlocked, AppError } = ctx;
 wrap('connections:list', async function () {
   ensureUnlocked();
   return ctx.vault.listConnections();
+});
+
+wrap('connections:mark-used', async function (p) {
+  var id = stringArg(p && p.id, '连接 ID', 200).trim();
+  if (!id) throw new AppError('INVALID_ARGUMENT', '连接 ID 不能为空');
+  var at = new Date().toISOString();
+  ctx.connectionLastUsed[id] = at;
+  saveUiState();
+  return { id: id, at: at };
 });
 
 wrap('connections:save', async function (p) {

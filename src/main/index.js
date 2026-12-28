@@ -20,7 +20,8 @@ const { closeAllRdpSessions, cleanupRdpTempFiles } = require('./ipc_rdp');
 // 依赖保险库的 IPC 调用会等待保险库初始化 Promise；以下频道不等待
 const PRE_VAULT_CHANNELS = {
   'app:info': true, 'local:shortcuts': true, 'ui:get': true,
-  'ui:set-minimal': true, 'ui:set-theme': true, 'ui:set-collapsed-groups': true, 'ssh:take-pending': true
+  'ui:set-minimal': true, 'ui:set-theme': true, 'ui:set-collapsed-groups': true, 'ssh:take-pending': true,
+  'connections:mark-used': true
 };
 
 ipcMain.on('hterm:term-write', function (event, msg) {

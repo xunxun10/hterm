@@ -19,6 +19,7 @@ const ctx = {
   theme: 'dark',
   sshProtocolEnabled: false,
   collapsedGroups: [],
+  connectionLastUsed: {},
   windowStates: {},
   pendingSshLinks: [],
   rendererReady: false,

@@ -1116,37 +1116,17 @@
   TerminalTabs.prototype.handleExit = function (payload) {
     var tab = this.findByTermId(payload.termId);
     if (!tab || tab.disposed) return;
-    tab.termId = null;
-    tab.sessionId = '';
-    this._refreshTabVaultLockBanner(tab);
-    this._closeTransfer(tab);
-    this._setStatus(tab, 'closed');
-    this._resetTargetState(tab);
-    var msg = payload.message || '';
-    var codeInfo = '';
-    if (payload.code !== null && payload.code !== undefined) codeInfo = '退出码 ' + payload.code;
-    else if (payload.signal) codeInfo = '信号 ' + payload.signal;
-    var detail = [msg, codeInfo].filter(Boolean).join(' · ') || '远程会话已结束';
-    var self = this;
-    this._showOverlay(tab, {
-      title: '会话已结束', detail: detail,
-      buttons: [
-        { label: '重新连接', primary: true, onClick: function () { self.reconnect(tab); } },
-        { label: '关闭标签', onClick: function () { self.close(tab); } }
-      ]
-    });
+    // 会话结束后直接关闭标签，不再弹框询问重连或关闭标签
+    this.close(tab);
   };
 
   TerminalTabs.prototype.handleSessionStatus = function (sessionId, state) {
     var self = this;
+    var matched = [];
     this.tabs.forEach(function (tab) {
-      if (tab.sessionId === sessionId && state === 'closed' && tab.termId) {
-        // 通道 close 事件会随后触发 term:exit；若未触发，兜底结束会话
-        tab.sessionId = '';
-        self._setStatus(tab, 'closed');
-        self._resetTargetState(tab);
-      }
+      if (tab.sessionId === sessionId && state === 'closed') matched.push(tab);
     });
+    matched.forEach(function (tab) { self.close(tab); });
   };
 
   TerminalTabs.prototype.onBanner = function (sessionId, message) {

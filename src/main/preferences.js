@@ -18,12 +18,30 @@ function uiStatePath() {
   return path.join(ctx.localDataDir, 'ui-state.json');
 }
 
+/** 只保留最近 200 条连接使用时间，值为 ISO 时间字符串 */
+function normalizeConnectionLastUsed(input) {
+  var out = {};
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return out;
+  var rows = [];
+  Object.keys(input).forEach(function (id) {
+    if (!id || id.length > 200) return;
+    var raw = input[id];
+    var ms = typeof raw === 'number' ? raw : Date.parse(String(raw || ''));
+    if (!isFinite(ms) || ms <= 0) return;
+    rows.push({ id: id, ms: ms });
+  });
+  rows.sort(function (a, b) { return b.ms - a.ms; });
+  rows.slice(0, 200).forEach(function (row) { out[row.id] = new Date(row.ms).toISOString(); });
+  return out;
+}
+
 function loadUiState() {
   ctx.lastDownloadDir = '';
   ctx.minimalMode = false;
   ctx.theme = 'dark';
   ctx.sshProtocolEnabled = false;
   ctx.collapsedGroups = [];
+  ctx.connectionLastUsed = {};
   ctx.windowStates = {};
   try {
     var data = JSON.parse(fs.readFileSync(uiStatePath(), 'utf8'));
@@ -34,6 +52,7 @@ function loadUiState() {
     if (data && data.theme === 'light') ctx.theme = 'light';
     if (data && data.sshProtocol === true) ctx.sshProtocolEnabled = true;
     if (data && data.collapsedGroups) ctx.collapsedGroups = GroupCollapse.normalize(data.collapsedGroups);
+    if (data) ctx.connectionLastUsed = normalizeConnectionLastUsed(data.connectionLastUsed);
     if (data && data.windowStates && typeof data.windowStates === 'object') {
       ['main', 'vnc', 'rdp'].forEach(function (key) {
         var state = WindowState.normalize(data.windowStates[key]);
@@ -51,6 +70,7 @@ function saveUiState() {
       theme: ctx.theme,
       sshProtocol: !!ctx.sshProtocolEnabled,
       collapsedGroups: ctx.collapsedGroups,
+      connectionLastUsed: normalizeConnectionLastUsed(ctx.connectionLastUsed),
       windowStates: ctx.windowStates
     }, null, 2), { encoding: 'utf8', mode: 0o600 });
   } catch (e) {
@@ -195,7 +215,8 @@ wrap('ui:get', async function () {
     theme: ctx.theme,
     sshProtocol: !!ctx.sshProtocolEnabled,
     sshProtocolRegistered: ctx.sshProtocolEnabled ? isSshProtocolClient() : false,
-    collapsedGroups: ctx.collapsedGroups.slice()
+    collapsedGroups: ctx.collapsedGroups.slice(),
+    connectionLastUsed: normalizeConnectionLastUsed(ctx.connectionLastUsed)
   };
 });
 

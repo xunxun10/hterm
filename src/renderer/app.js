@@ -47,6 +47,7 @@
     appInfo: null,
     shortcuts: [],
     connections: [],
+    connectionLastUsed: {},
     tabs: [{ id: 'welcome', type: 'welcome', title: '欢迎', icon: '◆', closable: false, status: '' }],
     activeTabId: 'welcome',
     transferJobs: new Map(),
@@ -138,6 +139,7 @@
       (pref.data.collapsedGroups || []).forEach(function (group) {
         if (typeof group === 'string') App.collapsedGroups[group] = true;
       });
+      App.connectionLastUsed = (pref.data.connectionLastUsed && typeof pref.data.connectionLastUsed === 'object') ? pref.data.connectionLastUsed : {};
     }
     applyTheme();
     applyMinimalMode();
@@ -607,9 +609,24 @@
     openConnection(c);
   };
 
+  // 记录最近使用时间，欢迎页“最近连接”按此时间排序并持久化到 ui-state.json
+  function markConnectionUsed(c) {
+    if (!c || !c.id) return;
+    if (!App.connectionLastUsed || typeof App.connectionLastUsed !== 'object') App.connectionLastUsed = {};
+    App.connectionLastUsed[c.id] = new Date().toISOString();
+    if (typeof ctx.renderWelcome === 'function') ctx.renderWelcome();
+    call('connections:mark-used', { id: c.id }).then(function (res) {
+      if (res && res.ok && res.data && res.data.id && res.data.at) {
+        // 若期间没有更新的使用记录，用主进程时间校准
+        if (App.connectionLastUsed[res.data.id] <= res.data.at) App.connectionLastUsed[res.data.id] = res.data.at;
+      }
+    });
+  }
+
   async function openTerminal(c) {
     var ready = await ensureConnectionUnlocked(c);
     if (!ready) return;
+    markConnectionUsed(ready);
     App.terminalTabs.open(ready);
   }
 
@@ -618,6 +635,7 @@
     if (!ready) return;
     c = ready;
     if (!c || connProtocol(c) !== 'vnc') { UI.toast('该连接不是 VNC 连接', 'error'); return; }
+    markConnectionUsed(c);
     var secret = null;
     if (!c.hasPassword) {
       var activeRes = await call('remote:vnc-open', { connectionId: c.id, checkExisting: true });
@@ -646,6 +664,7 @@
       UI.toast('当前系统暂不支持内置远程桌面（Linux 内置，Windows 调用系统 mstsc）', 'info', 3600);
       return;
     }
+    markConnectionUsed(c);
     if (isWindowsPlatform()) {
       var winRes = await call('remote:rdp-open', { connectionId: c.id });
       if (winRes.ok) {
@@ -718,6 +737,7 @@
     var ready = await ensureConnectionUnlocked(c);
     if (!ready) return;
     c = ready;
+    markConnectionUsed(c);
     var owner = sessionId ? App.terminalTabs.findBySession(sessionId) : null;
     if (owner) {
       App.terminalTabs.openEmbeddedTransfer(owner, remotePath || '');
