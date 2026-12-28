@@ -49,17 +49,17 @@ wrap('sftp:close', async function (p) {
 });
 
 wrap('sftp:realpath', async function (p) {
-  var e = ctx.sessions.getSftp(stringArg(p.sftpId, 'SFTP ID'));
+  var e = ctx.sessions.assertSftpUnlocked(stringArg(p.sftpId, 'SFTP ID'), '保险箱已锁定，请输入主密码解锁后再读取远程目录');
   return await sftpOps.realpath(e.sftp, stringArg(p.path, '路径') || '.');
 });
 
 wrap('sftp:list', async function (p) {
-  var e = ctx.sessions.getSftp(stringArg(p.sftpId, 'SFTP ID'));
+  var e = ctx.sessions.assertSftpUnlocked(stringArg(p.sftpId, 'SFTP ID'), '保险箱已锁定，请输入主密码解锁后再读取远程目录');
   return await sftpOps.list(e.sftp, stringArg(p.path, '路径') || '.');
 });
 
 wrap('sftp:rename', async function (p) {
-  var e = ctx.sessions.getSftp(stringArg(p.sftpId, 'SFTP ID'));
+  var e = ctx.sessions.assertSftpUnlocked(stringArg(p.sftpId, 'SFTP ID'), '保险箱已锁定，请输入主密码解锁后再重命名远程文件');
   var oldPath = stringArg(p.path, '路径');
   var name = stringArg(p.name, '名称').trim();
   if (!name || name === '.' || name === '..' || name.indexOf('/') >= 0 || /[\x00-\x1f]/.test(name)) {

@@ -400,6 +400,10 @@ class Vault {
     return this.status();
   }
 
+  isVaultLocked() {
+    return !this.vaultPayload;
+  }
+
   status() {
     var hasMaster = !!(this.vaultWraps && this.vaultWraps.master);
     var normalAuto = this.normalWraps || (this._currentDoc && this._currentDoc.normal && this._currentDoc.normal.wraps ? this._currentDoc.normal.wraps.auto : null);
@@ -1305,6 +1309,13 @@ class Vault {
     this._writeFile();
     MyLog.info('connections batch applied', counts);
     return counts;
+  }
+
+  /** 返回连接是否依赖保险箱数据（放入保险箱、跳板机或共用密码来源依赖保险箱） */
+  connectionRequiresVault(id) {
+    if (!this.normalPayload) return false;
+    var c = this._findConnection(String(id || ''));
+    return c ? this._requiresVault(c) : false;
   }
 
   /** 仅主进程内部使用，用于建立 SSH 连接 */

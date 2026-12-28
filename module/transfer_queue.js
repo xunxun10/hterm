@@ -164,6 +164,17 @@ class TransferQueue {
     return this._view(job, true);
   }
 
+  jobTarget(jobId) {
+    var job = this.jobs.get(jobId);
+    if (!job) throw new AppError('NOT_FOUND', '传输任务不存在');
+    var params = job._params || {};
+    return {
+      connectionId: params.connectionId || job.connectionId || '',
+      sessionId: params.sessionId || job.sessionId || '',
+      jump: params.jump ? Object.assign({}, params.jump) : null
+    };
+  }
+
   retryJob(jobId) {
     var old = this.jobs.get(jobId);
     if (!old) throw new AppError('NOT_FOUND', '传输任务不存在');
@@ -223,7 +234,10 @@ class TransferQueue {
       var jump = job.jump || null;
       var session = await this.sessions.acquire(job.sessionId, job.connectionId, null, jump);
       job.sessionId = session.id;
-      var sftpRes = await this.sessions.openSftp({ sessionId: session.id, connectionId: job.connectionId, jump: jump });
+      // 已进入队列的传输视为在途任务，保险箱锁定时仍可继续使用已有会话
+      var sftpRes = await this.sessions.openSftp({
+        sessionId: session.id, connectionId: job.connectionId, jump: jump, allowVaultLocked: true
+      });
       job._sftpId = sftpRes.sftpId;
       job._sftp = this.sessions.getSftp(sftpRes.sftpId).sftp;
       throwIfCanceled(job);
@@ -756,11 +770,24 @@ class TransferQueue {
 
   cancelByConnectionIds(connectionIds) {
     var set = connectionIds instanceof Set ? connectionIds : new Set(connectionIds || []);
-    if (!set.size) return;
+    var sessions = this.sessions;
+    function targetRequiresVault(job) {
+      if (!job) return false;
+      if (job.connectionId && set.has(job.connectionId)) return true;
+      if (sessions && typeof sessions.connectionRequiresVault === 'function') {
+        if (job.connectionId && sessions.connectionRequiresVault(job.connectionId)) return true;
+        if (job.jump && job.jump.connectionId && sessions.connectionRequiresVault(job.jump.connectionId)) return true;
+      }
+      if (sessions && typeof sessions.sessionRequiresVault === 'function') {
+        if (job.sessionId && sessions.sessionRequiresVault(job.sessionId)) return true;
+        if (job.jump && job.jump.sessionId && sessions.sessionRequiresVault(job.jump.sessionId)) return true;
+      }
+      return false;
+    }
     var ids = Array.from(this.jobs.keys());
     for (var i = 0; i < ids.length; i++) {
       var j = this.jobs.get(ids[i]);
-      if (j && set.has(j.connectionId) && ['queued', 'connecting', 'scanning', 'conflict', 'running'].indexOf(j.status) >= 0) {
+      if (j && targetRequiresVault(j) && ['queued', 'connecting', 'scanning', 'conflict', 'running'].indexOf(j.status) >= 0) {
         try { this.cancel(ids[i]); } catch (e) {}
       }
     }

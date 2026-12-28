@@ -26,14 +26,31 @@
       return isSecureLevel(status) ? '安全模式' : '需加固';
     }
 
+    function formatAutoLockTime(status) {
+      if (!status || !status.autoLockAt) return '';
+      var d = new Date(status.autoLockAt);
+      if (isNaN(d.getTime())) return '';
+      function pad(n) { return n < 10 ? '0' + n : String(n); }
+      return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+        ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+    }
+
+    function autoLockText(status) {
+      var time = formatAutoLockTime(status);
+      return time ? '下次自动锁定时间：' + time : '12 小时后自动锁定';
+    }
+
     function modeDetail(status) {
       if (!status) return '';
       if (status.locked) return '保险箱已锁定，内存中的凭据已清除。';
       if (isSecureLevel(status)) {
         if (status.vaultLocked) {
-          return '安全级别为安全模式：主密码用于保护保险箱中的连接。普通连接可直接打开；打开保险箱连接时才需要输入主密码解密，解锁 12 小时后自动锁定。';
+          return '安全级别为安全模式：主密码用于保护保险箱中的连接。普通连接可直接打开；打开保险箱连接时才需要输入主密码解密，解锁 12 小时后自动锁定。自动锁定后，已打开的 SSH/SFTP 会话和终端历史会保留，输入与文件操作需重新解锁。';
         }
-        return '安全级别为安全模式：保险箱已解锁，12 小时后自动锁定。普通连接无需主密码；打开其他保险箱连接时会复用本次解锁。';
+        var lockText = status.hasMaster && formatAutoLockTime(status)
+          ? '下次自动锁定时间：' + formatAutoLockTime(status) + '（解锁后 12 小时）'
+          : '12 小时后自动锁定';
+        return '安全级别为安全模式：保险箱已解锁，' + lockText + '；自动锁定后已打开的 SSH/SFTP 会话会保留并冻结输入。普通连接无需主密码；打开其他保险箱连接时会复用本次解锁。';
       }
       if (status.normalUnlockMode === 'safe_storage' || status.unlockMode === 'safe_storage') return '安全级别为“需加固”：未设置主密码，普通连接与保险箱均使用操作系统安全存储自动解密（' + (status.safeBackend || 'system') + '）。它只能防止凭据明文落盘，不能防御本机恶意程序；设置主密码可保护放入保险箱的连接。';
       return '安全级别为“需加固”：未设置主密码，普通连接与保险箱均使用设备绑定的 AES-256-GCM 自动解密。设备绑定只能防止凭据以明文落盘，不能替代主密码；设置主密码可保护放入保险箱的连接。';
@@ -44,7 +61,10 @@
       var pill = App.els['vault-pill'];
       var btn = App.els['btn-vault-pill'];
       var lockBtn = App.els['btn-lock'];
-      if (!pill) return;
+      if (!pill) {
+        if (typeof App.refreshVaultLockUi === 'function') App.refreshVaultLockUi();
+        return;
+      }
       var normalLocked = !!status.locked;
       var vaultLocked = !normalLocked && !!status.vaultLocked;
       var vaultUnlocked = !normalLocked && !status.vaultLocked;
@@ -54,7 +74,7 @@
       pill.querySelector('.pill-text').textContent = vaultUnlocked ? '保险箱已解锁' : '保险箱已锁定';
       if (normalLocked) btn.title = '保险箱已锁定，请先解锁';
       else if (vaultLocked) btn.title = status.hasMaster ? '保险箱已锁定，打开保险箱连接时输入主密码解锁' : '保险箱已锁定，点击自动解锁';
-      else btn.title = '保险箱已解锁' + (status.hasMaster ? '，12 小时后自动锁定' : '');
+      else btn.title = '保险箱已解锁' + (status.hasMaster ? '，' + autoLockText(status) : '');
       lockBtn.disabled = normalLocked || vaultLocked || !status.hasMaster;
       lockBtn.title = !status.hasMaster ? '未设置主密码，保险箱使用自动解锁' : (vaultLocked ? '保险箱已锁定' : '锁定保险箱');
       var newBtn = App.els['btn-new-conn'];
@@ -64,6 +84,7 @@
       var selectBtn = App.els['btn-select-conn'];
       if (selectBtn) selectBtn.disabled = normalLocked;
       if (normalLocked) { App.selectMode = false; App.selectedConnIds = {}; }
+      if (typeof App.refreshVaultLockUi === 'function') App.refreshVaultLockUi();
     }
 
     async function onUnlocked(status, opts) {
@@ -100,28 +121,56 @@
       ctx.renderTransferDrawer();
     }
 
+    function confirmLockVaultDialog() {
+      return new Promise(function (resolve) {
+        var settled = false;
+        var disconnectCheck = el('input', { type: 'checkbox' });
+        var cancelBtn = el('button', { className: 'btn', type: 'button', text: '取消' });
+        var okBtn = el('button', { className: 'btn btn-primary', type: 'button', text: '锁定', 'data-autofocus': '' });
+        var modal = null;
+        function finish(result) {
+          if (settled) return;
+          settled = true;
+          if (modal && !modal.closed) modal.close();
+          resolve(result);
+        }
+        cancelBtn.addEventListener('click', function () { finish({ confirmed: false }); });
+        okBtn.addEventListener('click', function () {
+          finish({ confirmed: true, disconnectSessions: !!disconnectCheck.checked });
+        });
+        var content = el('div', { className: 'confirm-box' }, [
+          el('p', { className: 'confirm-text', text: '锁定后将清除内存中的保险箱密码，保险箱连接需要重新输入主密码解锁。' }),
+          el('p', { className: 'confirm-detail', text: '已打开的 SSH/SFTP 会话和终端历史会保留，但输入和新的文件操作会暂停，解锁后可原地继续；普通连接不受影响。' }),
+          el('label', { className: 'checkline' }, [disconnectCheck, ' 同时断开保险箱相关 SSH 会话、取消相关传输并关闭远程桌面窗口'])
+        ]);
+        modal = UI.showModal({
+          title: '锁定保险箱', content: content, footer: [cancelBtn, okBtn],
+          dismissible: true,
+          onClose: function () { if (!settled) { settled = true; resolve({ confirmed: false }); } }
+        });
+      });
+    }
+
     async function lockVault() {
       if (!App.vaultStatus || App.vaultStatus.locked) return;
       if (!App.vaultStatus.hasMaster) { UI.toast('未设置主密码，保险箱使用自动解锁', 'info'); return; }
       if (App.vaultStatus.vaultLocked) { UI.toast('保险箱已锁定', 'info'); return; }
-      var ok = await UI.confirmDialog({
-        title: '锁定保险箱',
-        message: '锁定后将关闭保险箱连接对应的会话、取消相关传输，并清除内存中的保险箱密码；普通连接不受影响。',
-        confirmText: '锁定'
-      });
-      if (!ok) return;
-      var res = await call('vault:lock');
+      var choice = await confirmLockVaultDialog();
+      if (!choice || !choice.confirmed) return;
+      var res = await call('vault:lock', { disconnectSessions: !!choice.disconnectSessions });
       if (!res.ok) { UI.toast(res.error.message, 'error'); return; }
       updateVaultPill(res.data);
       await ctx.loadConnections();
       ctx.renderWelcome();
-      UI.toast('保险箱已锁定，普通连接不受影响', 'success');
+      UI.toast(choice.disconnectSessions
+        ? '保险箱已锁定，相关会话和传输已断开'
+        : '保险箱已锁定，已有会话已冻结，解锁后可继续', 'success');
     }
 
     // 保险箱主密码解锁满 12 小时后由主进程自动锁定
     function onVaultAutoLocked(status) {
       if (status) updateVaultPill(status);
-      UI.toast('保险箱已自动锁定，打开保险箱连接时需重新输入主密码', 'info');
+      UI.toast('保险箱已自动锁定，已有 SSH/SFTP 会话已冻结，输入前请重新输入主密码解锁', 'info', 5200);
       ctx.loadConnections();
       ctx.renderWelcome();
     }
@@ -176,7 +225,8 @@
           }
           updateVaultPill(res.data);
           await ctx.loadConnections();
-          UI.toast('保险箱已解锁，12 小时后自动锁定', 'success', 2200);
+          var unlockTime = formatAutoLockTime(res.data);
+          UI.toast('保险箱已解锁，' + (unlockTime ? '下次自动锁定时间：' + unlockTime : '12 小时后自动锁定'), 'success', 3600);
           finish(true);
         }
         submitBtn.addEventListener('click', function () { submit(); });
@@ -278,7 +328,7 @@
           el('div', { className: 'mode-desc', text: modeDetail(current) }),
           secure ? null : el('div', { className: 'mode-warning', text: '⚠ 建议设置主密码：自动解锁无法防御已控制当前用户会话的恶意程序（例如调用系统解密接口、读取进程内存或记录键盘输入）。' }),
           el('div', { className: 'mode-foot', text: '解锁方式：' + (secure
-            ? (current.vaultLocked ? '主密码（保险箱当前已锁定，打开保险箱连接时输入主密码解密）' : '主密码（保险箱已解锁，12 小时后自动锁定）')
+            ? (current.vaultLocked ? '主密码（保险箱当前已锁定，打开保险箱连接时输入主密码解密）' : '主密码（保险箱已解锁，' + autoLockText(current) + '）')
             : ((current.normalUnlockMode || current.unlockMode) === 'safe_storage' ? '系统安全存储自动解锁' : '设备绑定自动解锁')) })
         ]);
         wrap.appendChild(mode);

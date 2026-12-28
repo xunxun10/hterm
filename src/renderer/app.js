@@ -68,6 +68,19 @@
     _searchText: ''
   };
   window.App = App;
+  App.connectionNeedsVault = connectionNeedsVault;
+  App.connectionNeedsVaultById = function (id) {
+    if (!id) return false;
+    var found = (App.connections || []).find(function (c) { return c && c.id === id; });
+    return connectionNeedsVault(found);
+  };
+  App.isVaultLocked = function () {
+    return !!(App.vaultStatus && App.vaultStatus.vaultLocked);
+  };
+  App.refreshVaultLockUi = function () {
+    if (App.terminalTabs && typeof App.terminalTabs.refreshVaultLockState === 'function') App.terminalTabs.refreshVaultLockState();
+    if (App.sftpTabs && typeof App.sftpTabs.refreshVaultLockState === 'function') App.sftpTabs.refreshVaultLockState();
+  };
 
   // 跨拆分文件共享的上下文；app_xxx.js 在加载时注册功能定义
   var ctx = {
@@ -843,6 +856,7 @@
   var openBatchConnectionsModal = ctx.openBatchConnectionsModal;
   var lockVault = ctx.lockVault;
   var onVaultAutoLocked = ctx.onVaultAutoLocked;
+  App.ensureVaultUnlocked = ensureVaultUnlocked;
   var openConnFilter = ctx.openConnFilter;
   var onConnFilterInput = ctx.onConnFilterInput;
   var onConnFilterKeydown = ctx.onConnFilterKeydown;

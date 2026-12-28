@@ -110,6 +110,67 @@ class SshSessionManager {
     this.sfts = new Map();
   }
 
+  _isVaultLocked() {
+    if (!this.vault) return false;
+    if (typeof this.vault.isVaultLocked === 'function') {
+      try { return !!this.vault.isVaultLocked(); } catch (e) { return false; }
+    }
+    return !!(typeof this.vault.status === 'function' && this.vault.status().vaultLocked);
+  }
+
+  _connectionRequiresVault(connectionId) {
+    if (!connectionId || !this.vault) return false;
+    if (typeof this.vault.connectionRequiresVault === 'function') {
+      try { return !!this.vault.connectionRequiresVault(connectionId); } catch (e) { return false; }
+    }
+    return false;
+  }
+
+  connectionRequiresVault(connectionId) {
+    return this._connectionRequiresVault(connectionId);
+  }
+
+  sessionRequiresVault(sessionId) {
+    var s = this.sessions.get(sessionId);
+    return !!(s && s.requiresVault);
+  }
+
+  isVaultLocked() {
+    return this._isVaultLocked();
+  }
+
+  isSessionVaultLocked(session) {
+    return !!(session && session.requiresVault && this._isVaultLocked());
+  }
+
+  isSessionVaultLockedById(sessionId) {
+    return this.isSessionVaultLocked(this.sessions.get(sessionId));
+  }
+
+  isTermVaultLocked(termId) {
+    var t = this.terms.get(termId);
+    return !!(t && this.isSessionVaultLocked(t.session));
+  }
+
+  assertSessionUnlocked(session, message) {
+    if (this.isSessionVaultLocked(session)) {
+      throw new AppError('VAULT_LOCKED', message || '保险箱已锁定，请输入主密码解锁后再操作');
+    }
+  }
+
+  assertSessionUnlockedById(sessionId, message) {
+    var session = this.sessions.get(sessionId);
+    if (!session || session.state !== 'ready') throw new AppError('SESSION_CLOSED', 'SSH 会话已关闭');
+    this.assertSessionUnlocked(session, message);
+    return session;
+  }
+
+  assertSftpUnlocked(sftpId, message) {
+    var e = this.getSftp(sftpId);
+    this.assertSessionUnlocked(e.session, message || '保险箱已锁定，请输入主密码解锁后再操作远程文件');
+    return e;
+  }
+
   _findReadySession(connectionId, expectedProfile) {
     var found = null;
     var expected = expectedProfile || null;
@@ -135,6 +196,7 @@ class SshSessionManager {
     var profile = conn.profile || {};
     var secret = conn.secret || {};
     var jumpId = String(profile.jumpConnectionId || '').trim();
+    var requiresVault = this._connectionRequiresVault(connectionId);
 
     if (jumpId && jumpId !== connectionId) {
       // 按当前保存的跳板机配置校验可复用会话，避免编辑跳板机后仍走已打开的旧会话
@@ -156,7 +218,8 @@ class SshSessionManager {
           oneTimeSecret: pickSecretForConnection(oneTimeSecret, connectionId, allowPlain),
           jump: jumpRoute,
           allowPasswordFallback: false,
-          holdParent: true
+          holdParent: true,
+          requiresVault: requiresVault || !!(parent && parent.requiresVault)
         });
       } catch (e) {
         // 本次新建的跳板机会话若没有任何通道（例如目标认证提示、转发失败）应立即回收
@@ -171,7 +234,8 @@ class SshSessionManager {
       connectionId: connectionId,
       oneTimeSecret: pickSecretForConnection(oneTimeSecret, connectionId, allowPlain),
       jump: null,
-      allowPasswordFallback: false
+      allowPasswordFallback: false,
+      requiresVault: requiresVault
     });
   }
 
@@ -214,7 +278,8 @@ class SshSessionManager {
       return {
         profile: profile,
         secret: matched.secret || {},
-        connectionId: connectionId || (matched.profile && matched.profile.id) || ''
+        connectionId: connectionId || (matched.profile && matched.profile.id) || '',
+        requiresVault: this._connectionRequiresVault(matched.profile && matched.profile.id)
       };
     }
     var agentPath = '';
@@ -225,17 +290,26 @@ class SshSessionManager {
         authType: 'agent', agent: agentPath, privateKeyPath: '', rememberPassword: false, rememberPassphrase: false
       },
       secret: {},
-      connectionId: ''
+      connectionId: '',
+      requiresVault: false
     };
   }
 
   async _connectNested(jump, oneTimeSecret) {
+    var parent = this.sessions.get(jump.sessionId);
     var resolved = this._resolveNested(jump);
+    var requiresVault = !!(parent && parent.requiresVault) ||
+      !!resolved.requiresVault ||
+      this._connectionRequiresVault(jump.connectionId);
+    if (requiresVault && this._isVaultLocked()) {
+      throw new AppError('VAULT_LOCKED', '保险箱已锁定，请输入主密码解锁后再继续');
+    }
     return await this._connectProfile(resolved.profile, resolved.secret, {
       connectionId: resolved.connectionId || '',
       oneTimeSecret: oneTimeSecret,
       jump: jump,
-      allowPasswordFallback: true
+      allowPasswordFallback: true,
+      requiresVault: requiresVault
     });
   }
 
@@ -270,7 +344,8 @@ class SshSessionManager {
       baseShellPid: 0,
       nestedShellPid: 0,
       detectionTargetCache: null,
-      x11Relay: null
+      x11Relay: null,
+      requiresVault: !!(options.requiresVault || this._connectionRequiresVault(connectionId))
     };
 
     if (profile.x11Forward) {
@@ -306,8 +381,8 @@ class SshSessionManager {
       port: port,
       username: username,
       readyTimeout: 20000,
-      keepaliveInterval: 15000,
-      keepaliveCountMax: 4,
+      keepaliveInterval: 60000,
+      keepaliveCountMax: 3,
       tryKeyboard: true,
       hostVerifier: function (key) {
         var result;
@@ -589,6 +664,13 @@ class SshSessionManager {
   /** 打开一条后台控制会话并持有它，用于自动探测更深层 SSH 目标（不弹出任何认证框） */
   async openControl(jump, oneTimeSecret) {
     var normJump = normalizeJump(jump);
+    var parent = this.sessions.get(normJump.sessionId);
+    if (this._isVaultLocked() && (
+      (parent && parent.requiresVault) ||
+      this._connectionRequiresVault(normJump.connectionId)
+    )) {
+      throw new AppError('VAULT_LOCKED', '保险箱已锁定，请输入主密码解锁后再继续');
+    }
     var session = await this._connectNested(normJump, oneTimeSecret || null);
     var token = this._hold(session);
     return { sessionId: session.id, holdId: token, connectionId: session.connectionId || '' };
@@ -707,6 +789,7 @@ class SshSessionManager {
     options = options || {};
     var session = this.sessions.get(sessionId);
     if (!session || session.state !== 'ready') throw new AppError('SESSION_CLOSED', 'SSH 会话已关闭');
+    this.assertSessionUnlocked(session, '保险箱已锁定，请输入主密码解锁后再操作');
     var mode = options.mode === 'nested' ? 'nested' : 'base';
     var startHintMs = Number(options.startHintMs) || 0;
     var res;
@@ -778,14 +861,14 @@ class SshSessionManager {
     uniq.forEach(function (id) { self.closeSession(id); });
   }
 
-  /** 仅断开属于指定连接（保险箱连接及其密码共用方）的会话 */
+  /** 断开属于指定连接（保险箱连接及其密码共用方）或由保险箱会话派生的嵌套会话 */
   disconnectByConnectionIds(connectionIds) {
     var set = connectionIds instanceof Set ? connectionIds : new Set(connectionIds || []);
-    if (!set.size) return;
     var self = this;
     var ids = [];
     this.sessions.forEach(function (s, id) {
-      if (s && s.connectionId && set.has(s.connectionId)) ids.push(id);
+      if (!s) return;
+      if ((s.connectionId && set.has(s.connectionId)) || s.requiresVault) ids.push(id);
     });
     ids.forEach(function (id) { self.closeSession(id); });
   }
@@ -794,6 +877,7 @@ class SshSessionManager {
 
   async openTerm(options) {
     var session = await this.acquire(options.sessionId, options.connectionId, options.secret);
+    this.assertSessionUnlocked(session, '保险箱已锁定，请输入主密码解锁后再打开终端');
     var cols = Math.max(20, Math.min(500, parseInt(options.cols, 10) || 80));
     var rows = Math.max(5, Math.min(200, parseInt(options.rows, 10) || 24));
     var self = this;
@@ -896,6 +980,7 @@ class SshSessionManager {
   writeTerm(termId, data) {
     var t = this.terms.get(termId);
     if (!t || t.closed) return false;
+    if (this.isSessionVaultLocked(t.session)) return false;
     if (typeof data !== 'string' || data.length === 0 || data.length > 1024 * 1024) return false;
     try {
       t.stream.write(Buffer.from(data, 'utf8'));
@@ -935,7 +1020,17 @@ class SshSessionManager {
   // ==================== SFTP 通道 ====================
 
   async openSftp(options) {
+    options = options || {};
     var session = await this.acquire(options.sessionId, options.connectionId, options.secret, options.jump);
+    var reusedExisting = !!(options.sessionId && session.id === options.sessionId);
+    if (!options.allowVaultLocked || !reusedExisting) {
+      try {
+        this.assertSessionUnlocked(session, '保险箱已锁定，请输入主密码解锁后再打开文件传输');
+      } catch (e) {
+        if (!reusedExisting && session.channels.size === 0 && session.pending <= 0) this.closeSession(session.id);
+        throw e;
+      }
+    }
     session.pending++;
     var sftp;
     try {
@@ -970,8 +1065,7 @@ class SshSessionManager {
 
   /** 在已有会话上临时打开 SFTP 子通道解析路径（如远程主目录），不长期占用会话 */
   async homeDir(sessionId) {
-    var session = this.sessions.get(sessionId);
-    if (!session || session.state !== 'ready') throw new AppError('SESSION_CLOSED', 'SSH 会话已关闭');
+    var session = this.assertSessionUnlockedById(sessionId, '保险箱已锁定，请输入主密码解锁后再读取远程目录');
     return await new Promise(function (resolve, reject) {
       session.client.sftp(function (err, sftp) {
         if (err) { reject(new AppError('SFTP_FAILED', '打开 SFTP 通道失败: ' + (err.message || err))); return; }

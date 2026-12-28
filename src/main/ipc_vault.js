@@ -42,10 +42,10 @@ wrap('vault:unlock-auto', async function () {
   return Object.assign({ success: ok }, ctx.vault.status());
 });
 
-wrap('vault:lock', async function () {
+wrap('vault:lock', async function (p) {
   ensureVault();
   var status = ctx.vault.lockVault();
-  cleanupForVaultLock();
+  cleanupForVaultLock({ disconnectSessions: !!(p && p.disconnectSessions) });
   return status;
 });
 

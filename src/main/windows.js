@@ -82,7 +82,7 @@ function initBackend() {
     file: path.join(ctx.localDataDir, 'vault.json'),
     safeStorage: safeStorage,
     platform: process.platform,
-    // 主密码模式解锁 12 小时后自动锁定：断开终端/远程桌面/传输并通知渲染进程
+    // 主密码模式解锁 12 小时后自动锁定：保留已建立的 SSH/SFTP 会话与在途传输，冻结输入并通知渲染进程
     onAutoLock: function (status) {
       cleanupForVaultLock();
       MyLog.info('vault auto locked: master password session timeout');

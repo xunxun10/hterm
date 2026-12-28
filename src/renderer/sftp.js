@@ -287,6 +287,41 @@
     this._refreshTimer = null;
   }
 
+  SftpTabs.prototype._connectionNeedsVault = function (c) {
+    if (!c) return false;
+    if (c.inVault || c.requiresVault) return true;
+    var app = this.app;
+    return !!(c.id && app && typeof app.connectionNeedsVaultById === 'function' && app.connectionNeedsVaultById(c.id));
+  };
+
+  SftpTabs.prototype._tabNeedsVault = function (tab) {
+    if (!tab) return false;
+    if (tab.requiresVault) return true;
+    if (this._connectionNeedsVault(tab.connection)) return true;
+    var app = this.app;
+    if (app && typeof app.connectionNeedsVaultById === 'function') {
+      if (tab.connectionId && app.connectionNeedsVaultById(tab.connectionId)) return true;
+      if (tab.remoteConnectionId && app.connectionNeedsVaultById(tab.remoteConnectionId)) return true;
+    }
+    if (tab.jump && (tab.jump.requiresVault || (tab.jump.connectionId && app && typeof app.connectionNeedsVaultById === 'function' && app.connectionNeedsVaultById(tab.jump.connectionId)))) return true;
+    return false;
+  };
+
+  SftpTabs.prototype._isTabVaultLocked = function (tab) {
+    var app = this.app;
+    return !!(app && app.vaultStatus && app.vaultStatus.vaultLocked && this._tabNeedsVault(tab));
+  };
+
+  SftpTabs.prototype._notifyVaultLocked = function () {
+    UI.toast('保险箱已锁定，请先解锁后再操作远程文件', 'info', 2400);
+  };
+
+  SftpTabs.prototype._blockIfVaultLocked = function (tab) {
+    if (!this._isTabVaultLocked(tab)) return false;
+    this._notifyVaultLocked();
+    return true;
+  };
+
   SftpTabs.prototype._newPaneState = function () {
     return {
       path: '', parent: null, entries: [], selected: new Set(),
@@ -339,6 +374,9 @@
       targetKey: options.targetKey || '',
       onHome: typeof options.onHome === 'function' ? options.onHome : null,
       onSessionReady: typeof options.onSessionReady === 'function' ? options.onSessionReady : null,
+      requiresVault: !!options.requiresVault ||
+        !!(connection && (connection.inVault || connection.requiresVault)) ||
+        !!(app && typeof app.connectionNeedsVaultById === 'function' && connId && app.connectionNeedsVaultById(connId)),
       sftpId: null,
       online: false,
       connecting: false,
@@ -580,6 +618,7 @@
       p.el.classList.remove('drag-over');
       if (!tab.online) return;
       e.preventDefault();
+      if (self._blockIfVaultLocked(tab)) return;
       var files = e.dataTransfer && e.dataTransfer.files;
       var paths = [];
       if (files) {
@@ -631,6 +670,7 @@
 
   SftpTabs.prototype._pickUpload = async function (tab, targetDir) {
     if (tab.disposed) return;
+    if (this._blockIfVaultLocked(tab)) return;
     if (!tab.online) { UI.toast('远程连接尚未就绪', 'info'); return; }
     var dir = targetDir || tab.paneStates.remote.path || tab.remoteHome || '/';
     var paths = await pickLocalSources(dir);
@@ -640,6 +680,7 @@
 
   SftpTabs.prototype._downloadItem = async function (tab, item) {
     if (tab.disposed || !item) return;
+    if (this._blockIfVaultLocked(tab)) return;
     if (!tab.online) { UI.toast('远程连接尚未就绪', 'info'); return; }
     if (item.isSymlink) { UI.toast('符号链接暂不支持下载', 'info'); return; }
     if (item.isDir) {
@@ -678,6 +719,7 @@
 
   SftpTabs.prototype._addTransfer = function (tab, payload) {
     if (tab.disposed) return;
+    if (this._blockIfVaultLocked(tab)) return;
     if (!tab.online) { UI.toast('远程连接尚未就绪', 'info'); return; }
     var connId = tab.remoteConnectionId !== undefined
       ? tab.remoteConnectionId
@@ -748,6 +790,7 @@
 
   SftpTabs.prototype._downloadSelected = async function (tab) {
     if (tab.disposed) return;
+    if (this._blockIfVaultLocked(tab)) return;
     if (!tab.online) { UI.toast('远程连接尚未就绪', 'info'); return; }
     var st = tab.paneStates.remote;
     var paths = this._visibleEntries(tab).filter(function (e) { return st.selected.has(e.path); }).map(function (e) { return e.path; });
@@ -874,6 +917,15 @@
 
   SftpTabs.prototype._navigate = async function (tab, path, opts) {
     if (tab.disposed || !tab.online) return false;
+    if (this._isTabVaultLocked(tab)) {
+      if (opts && opts.quiet) return false;
+      var app = this.app;
+      if (opts && opts.unlockRetry) { this._notifyVaultLocked(); return false; }
+      if (!app || typeof app.ensureVaultUnlocked !== 'function') { this._notifyVaultLocked(); return false; }
+      var unlocked = await app.ensureVaultUnlocked();
+      if (!unlocked || tab.disposed || this._isTabVaultLocked(tab)) return false;
+      return await this._navigate(tab, path, Object.assign({}, opts || {}, { unlockRetry: true }));
+    }
     var st = tab.paneStates.remote;
     var p = tab.panes.remote;
     this._setPathEditing(tab, false);
@@ -907,6 +959,7 @@
 
   SftpTabs.prototype._rename = async function (tab, itemPath) {
     if (tab.disposed || !tab.online) return;
+    if (this._blockIfVaultLocked(tab)) return;
     var st = tab.paneStates.remote;
     var item = this._findEntry(st, itemPath);
     if (!item) return;
@@ -956,6 +1009,7 @@
   SftpTabs.prototype._attemptConnect = async function (tab, initialSecret) {
     if (tab.disposed || tab.connecting) return;
     tab.connecting = true;
+    tab._refreshAfterUnlock = false;
     tab.online = false;
     tab.paneStates.remote.selected.clear();
     this._setStatus(tab, 'connecting');
@@ -1118,9 +1172,24 @@
       self.tabs.forEach(function (tab) {
         if (tab.disposed) return;
         var r = tab.paneStates.remote;
+        if (self._isTabVaultLocked(tab)) {
+          if (tab.online && r.path) tab._refreshAfterUnlock = true;
+          return;
+        }
         if (tab.online && r.path) self._navigate(tab, r.path);
       });
     }, 250);
+  };
+
+  SftpTabs.prototype.refreshVaultLockState = function () {
+    var self = this;
+    this.tabs.forEach(function (tab) {
+      if (tab.disposed || !tab._refreshAfterUnlock) return;
+      if (self._isTabVaultLocked(tab)) return;
+      tab._refreshAfterUnlock = false;
+      var r = tab.paneStates.remote;
+      if (tab.online && r.path) self._navigate(tab, r.path, { quiet: true });
+    });
   };
 
   SftpTabs.prototype.disposeAll = function () {

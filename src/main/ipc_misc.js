@@ -22,10 +22,36 @@ wrap('ssh:trust-host', async function (p) {
 
 // ==================== 传输队列 ====================
 
+function ensureTransferVaultUnlocked(target) {
+  if (!ctx.sessions || typeof ctx.sessions.isVaultLocked !== 'function' || !ctx.sessions.isVaultLocked()) return;
+  target = target || {};
+  var requiresVault = false;
+  if (target.connectionId && ctx.vault && typeof ctx.vault.connectionRequiresVault === 'function' &&
+      ctx.vault.connectionRequiresVault(target.connectionId)) {
+    requiresVault = true;
+  }
+  if (!requiresVault && target.sessionId && typeof ctx.sessions.isSessionVaultLockedById === 'function' &&
+      ctx.sessions.isSessionVaultLockedById(target.sessionId)) {
+    requiresVault = true;
+  }
+  if (!requiresVault && target.jump) {
+    if (target.jump.connectionId && ctx.vault && typeof ctx.vault.connectionRequiresVault === 'function' &&
+        ctx.vault.connectionRequiresVault(target.jump.connectionId)) {
+      requiresVault = true;
+    }
+    if (!requiresVault && target.jump.sessionId && typeof ctx.sessions.isSessionVaultLockedById === 'function' &&
+        ctx.sessions.isSessionVaultLockedById(target.jump.sessionId)) {
+      requiresVault = true;
+    }
+  }
+  if (requiresVault) throw new AppError('VAULT_LOCKED', '保险箱已锁定，请解锁后再创建传输任务');
+}
+
 wrap('transfer:add', async function (p) {
   ensureUnlocked();
   var params = Object.assign({}, p || {});
   if (params.jump) params.jump = parseJumpArg(params.jump);
+  ensureTransferVaultUnlocked(params);
   return ctx.transfers.addJob(params);
 });
 
@@ -39,7 +65,9 @@ wrap('transfer:cancel', async function (p) {
 
 wrap('transfer:retry', async function (p) {
   ensureUnlocked();
-  return ctx.transfers.retryJob(stringArg(p.id, '任务 ID'));
+  var jobId = stringArg(p.id, '任务 ID');
+  ensureTransferVaultUnlocked(ctx.transfers.jobTarget(jobId));
+  return ctx.transfers.retryJob(jobId);
 });
 
 wrap('transfer:resolve', async function (p) {

@@ -70,7 +70,21 @@ function ensureUnlocked() {
   if (!ctx.vault || ctx.vault.status().locked) throw new AppError('VAULT_LOCKED', '保险箱已锁定，请先解锁');
 }
 
-// 锁定保险箱时仅清理保险箱连接（及共用其密码的连接）对应的会话与传输
+function isVaultLocked() {
+  if (!ctx.vault) return false;
+  if (typeof ctx.vault.isVaultLocked === 'function') return !!ctx.vault.isVaultLocked();
+  return !!(ctx.vault.status && ctx.vault.status().vaultLocked);
+}
+
+function connectionRequiresVault(connectionId) {
+  if (!connectionId || !ctx.vault) return false;
+  if (typeof ctx.vault.connectionRequiresVault === 'function') {
+    try { return !!ctx.vault.connectionRequiresVault(connectionId); } catch (e) { return false; }
+  }
+  return vaultConnectionIdSet().has(connectionId);
+}
+
+// 锁定保险箱时关闭远程桌面窗口；仅在明确要求时断开 SSH 会话并取消相关传输
 function vaultConnectionIdSet() {
   var ids = new Set();
   if (!ctx.vault) return ids;
@@ -82,13 +96,17 @@ function vaultConnectionIdSet() {
   return ids;
 }
 
-function cleanupForVaultLock() {
+function cleanupForVaultLock(options) {
+  options = options || {};
   var ids = vaultConnectionIdSet();
-  if (!ids.size) return;
-  if (ctx.transfers) ctx.transfers.cancelByConnectionIds(ids);
-  if (typeof ctx.closeRdpSessionsForConnections === 'function') ctx.closeRdpSessionsForConnections(ids);
-  if (typeof ctx.closeVncWindowsForConnections === 'function') ctx.closeVncWindowsForConnections(ids);
-  if (ctx.sessions) ctx.sessions.disconnectByConnectionIds(ids);
+  if (ids.size) {
+    if (typeof ctx.closeRdpSessionsForConnections === 'function') ctx.closeRdpSessionsForConnections(ids);
+    if (typeof ctx.closeVncWindowsForConnections === 'function') ctx.closeVncWindowsForConnections(ids);
+  }
+  if (options.disconnectSessions) {
+    if (ctx.transfers) ctx.transfers.cancelByConnectionIds(ids);
+    if (ctx.sessions) ctx.sessions.disconnectByConnectionIds(ids);
+  }
 }
 
 function wrap(name, fn) {
@@ -136,6 +154,8 @@ Object.assign(ctx, {
   publicVaultStatus: publicVaultStatus,
   ensureVault: ensureVault,
   ensureUnlocked: ensureUnlocked,
+  isVaultLocked: isVaultLocked,
+  connectionRequiresVault: connectionRequiresVault,
   vaultConnectionIdSet: vaultConnectionIdSet,
   cleanupForVaultLock: cleanupForVaultLock,
   wrap: wrap,

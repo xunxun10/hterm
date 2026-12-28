@@ -55,8 +55,17 @@ async function setup(password, options) {
   var vault = {
     profile: profile,
     secret: { password: password === undefined ? 'secret' : password },
+    vaultLocked: false,
+    requiresVault: !!options.requiresVault,
+    status: function () { return { vaultLocked: !!this.vaultLocked }; },
+    connectionRequiresVault: function (id) { return id === 'c1' && !!this.requiresVault; },
     getConnectionForConnect: function (id) {
       if (id !== 'c1') throw new Error('no such connection');
+      if (this.requiresVault && this.vaultLocked) {
+        var err = new Error('保险箱已锁定，请输入主密码解锁');
+        err.code = 'VAULT_LOCKED';
+        throw err;
+      }
       return { profile: Object.assign({}, this.profile), secret: Object.assign({}, this.secret) };
     }
   };
@@ -156,6 +165,134 @@ test('SSH: 主机密钥校验、密码认证、交互终端与退出事件', asy
     env.sessions.closeTerm(again.termId);
     await env.hub.waitFor('term:exit', function (d) { return d.termId === again.termId; });
   } finally {
+    await env.cleanup();
+  }
+});
+
+test('SSH: 保险箱锁定保留已有会话与终端历史并冻结输入，解锁后可原地继续和完成在途传输', async function () {
+  var env = await setup('secret', { requiresVault: true });
+  try {
+    await env.trust();
+    var opened = await env.sessions.openTerm({ connectionId: 'c1', cols: 80, rows: 24 });
+    await env.hub.waitFor('term:data', function (d) {
+      return d.termId === opened.termId && /welcome to mock ssh/.test(d.data);
+    });
+    var sftpRes = await env.sessions.openSftp({ connectionId: 'c1', sessionId: opened.sessionId });
+    var session = env.sessions.sessions.get(opened.sessionId);
+    assert.equal(session.requiresVault, true);
+
+    env.vault.vaultLocked = true;
+    assert.equal(env.sessions.isVaultLocked(), true);
+    assert.equal(env.sessions.isTermVaultLocked(opened.termId), true);
+    assert.equal(env.sessions.writeTerm(opened.termId, 'blocked input\n'), false);
+    await new Promise(function (r) { setTimeout(r, 80); });
+    assert.equal(env.server.commands.some(function (s) { return /blocked input/.test(s); }), false);
+    assert.equal(session.state, 'ready', '保险箱锁定不应断开已有 SSH 会话');
+    assert.equal(env.sessions.terms.has(opened.termId), true, '终端通道与历史应保留');
+    assert.equal(env.hub.events.some(function (e) {
+      return e.name === 'term:exit' && e.payload.termId === opened.termId;
+    }), false, '锁定不应触发会话结束覆盖层');
+
+    // 锁定期间阻止新开终端、新开 SFTP、读取目录/主目录和后台探测，但已有 SFTP 句柄仅允许内部在途传输使用
+    await assert.rejects(env.sessions.openTerm({ connectionId: 'c1' }), function (e) {
+      assert.equal(e.code, 'VAULT_LOCKED');
+      return true;
+    });
+    await assert.rejects(env.sessions.openSftp({ connectionId: 'c1', sessionId: opened.sessionId }), function (e) {
+      assert.equal(e.code, 'VAULT_LOCKED');
+      return true;
+    });
+    await assert.rejects(env.sessions.homeDir(opened.sessionId), function (e) {
+      assert.equal(e.code, 'VAULT_LOCKED');
+      return true;
+    });
+    await assert.rejects(env.sessions.probeState(opened.sessionId, {}), function (e) {
+      assert.equal(e.code, 'VAULT_LOCKED');
+      return true;
+    });
+    assert.throws(function () { env.sessions.assertSftpUnlocked(sftpRes.sftpId); }, /保险箱已锁定/);
+
+    // 锁定前已入队的传输继续使用已有会话完成
+    fs.writeFileSync(path.join(env.server.home, 'inflight.txt'), 'still downloading');
+    var localTarget = path.join(env.dir, 'inflight-download');
+    var job = env.queue.addJob({
+      type: 'download', connectionId: 'c1', sessionId: opened.sessionId,
+      sources: [HOME + '/inflight.txt'], targetDir: localTarget, conflictPolicy: 'overwrite'
+    });
+    var done = await jobDone(env, job.id);
+    assert.equal(done.status, 'done', done.error || '');
+    assert.equal(fs.readFileSync(path.join(localTarget, 'inflight.txt'), 'utf8'), 'still downloading');
+
+    // 解锁后同一会话继续输入，无需重新连接
+    env.vault.vaultLocked = false;
+    var echoP = env.hub.waitFor('term:data', function (d) {
+      return d.termId === opened.termId && /after unlock\r\n/.test(d.data);
+    });
+    assert.equal(env.sessions.writeTerm(opened.termId, 'after unlock\n'), true);
+    await echoP;
+    assert.equal(env.sessions.sessions.get(opened.sessionId), session);
+    var home = await env.sessions.homeDir(opened.sessionId);
+    assert.equal(home, HOME);
+    var sftp2 = await env.sessions.openSftp({ connectionId: 'c1', sessionId: opened.sessionId });
+    assert.equal(sftp2.sessionId, opened.sessionId);
+
+    env.sessions.closeSftp(sftpRes.sftpId);
+    env.sessions.closeSftp(sftp2.sftpId);
+    env.sessions.closeTerm(opened.termId);
+    await env.hub.waitFor('term:exit', function (d) { return d.termId === opened.termId; });
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('SSH: 保险箱会话派生的嵌套会话标记 requiresVault，锁定后阻止新建并随断开清理', async function () {
+  var env = await setup('secret', { requiresVault: true });
+  var serverB = new MockSshServer();
+  try {
+    await env.trust();
+    env.sessions.getDefaultAgentPath = function () { return ''; };
+    await serverB.start();
+    env.vault.matchConnectionForTarget = function (host, port, username) {
+      if (host === '127.0.0.1' && port === serverB.port && username === 'tester') {
+        return {
+          profile: {
+            id: 'c2', name: 'mock-b', host: '127.0.0.1', port: serverB.port, username: 'tester',
+            authType: 'password', privateKeyPath: '', agent: '', rememberPassword: true, rememberPassphrase: true
+          },
+          secret: { password: 'secret' }
+        };
+      }
+      return null;
+    };
+    var aTerm = await env.sessions.openTerm({ connectionId: 'c1' });
+    var jump = { sessionId: aTerm.sessionId, host: '127.0.0.1', port: serverB.port, username: 'tester' };
+    var bKey = null;
+    await assert.rejects(env.sessions.openSftp({ jump: jump }), function (e) {
+      assert.equal(e.code, 'HOST_KEY_UNKNOWN');
+      bKey = { keyType: e.details.keyType, blob: e.details.blob };
+      return true;
+    });
+    env.knownHosts.trust('127.0.0.1', serverB.port, bKey, false);
+    var sftpB = await env.sessions.openSftp({ jump: jump });
+    assert.equal(env.sessions.sessionRequiresVault(sftpB.sessionId), true, '经保险箱会话转发的嵌套会话应继承 requiresVault');
+
+    env.vault.vaultLocked = true;
+    // 已存在的嵌套会话仍可按 allowVaultLocked 复用（在途传输）
+    var sftpB2 = await env.sessions.openSftp({ sessionId: sftpB.sessionId, jump: jump, allowVaultLocked: true });
+    assert.equal(sftpB2.sessionId, sftpB.sessionId);
+    env.sessions.closeSftp(sftpB2.sftpId);
+    // 锁定期间不允许新建同目标的嵌套会话
+    await assert.rejects(env.sessions.openSftp({ jump: jump }), function (e) {
+      assert.equal(e.code, 'VAULT_LOCKED');
+      return true;
+    });
+    // 断开保险箱连接时，派生嵌套会话即使 connectionId 不在集合中也会被关闭
+    env.sessions.disconnectByConnectionIds(new Set(['c1']));
+    assert.equal(env.sessions.sessions.has(sftpB.sessionId), false);
+    assert.equal(env.sessions.sessions.has(aTerm.sessionId), false);
+  } finally {
+    try { env.sessions.disconnectAll(); } catch (e) {}
+    try { await serverB.close(); } catch (e) {}
     await env.cleanup();
   }
 });

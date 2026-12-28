@@ -97,6 +97,8 @@ test('vault: 设主密码后仅保险箱连接需要主密码，启动时按需�
   assert.equal(s2.canAutoUnlock, false);
   assert.equal(await v2.unlockAuto(), false);
   assert.equal(v2.listConnections().length, 2);
+  assert.equal(v2.connectionRequiresVault(normal.id), false);
+  assert.equal(v2.connectionRequiresVault(vaulted.id), true, '保险箱锁定时仍可判断连接是否依赖保险箱');
   assert.equal(v2.getConnectionForConnect(normal.id).secret.password, 'normal-pw');
   assert.throws(function () { v2.getConnectionForConnect(vaulted.id); }, /保险箱已锁定/);
 

@@ -139,7 +139,27 @@
     var view = UI.el('section', { className: 'view view-term hidden', dataset: { tabId: tab.id } });
     var host = UI.el('div', { className: 'term-host' });
     var overlay = UI.el('div', { className: 'term-overlay hidden' });
-    var wrap = UI.el('div', { className: 'term-wrap' }, [host, overlay]);
+    var lockText = UI.el('span', {
+      className: 'term-lock-text',
+      title: '已打开的 SSH/SFTP 会话继续保留，终端历史不会丢失；解锁后可原地继续输入。',
+      text: '保险箱已锁定，输入已暂停；会话与终端历史已保留，解锁后可继续。'
+    });
+    var lockBtn = UI.el('button', { className: 'btn btn-primary btn-sm term-lock-unlock', type: 'button', text: '解锁' });
+    lockBtn.addEventListener('click', function () {
+      var app = self.app;
+      if (!app || typeof app.ensureVaultUnlocked !== 'function') return;
+      app.ensureVaultUnlocked().then(function (ok) {
+        if (!ok || tab.disposed) return;
+        self.refreshVaultLockState();
+        if (tab.termId) { try { tab.term.focus(); } catch (e) {} }
+      });
+    });
+    var lockBanner = UI.el('div', { className: 'term-lock-banner hidden', role: 'status' }, [
+      UI.el('span', { className: 'term-lock-icon', text: '锁', 'aria-hidden': 'true' }),
+      lockText,
+      lockBtn
+    ]);
+    var wrap = UI.el('div', { className: 'term-wrap' }, [host, overlay, lockBanner]);
     var transferPane = UI.el('div', { className: 'term-sftp hidden' });
     var body = UI.el('div', { className: 'term-body' }, [wrap, transferPane]);
     view.appendChild(body);
@@ -148,6 +168,8 @@
     tab.termBodyEl = body;
     tab.termHost = host;
     tab.overlay = overlay;
+    tab.termWrapEl = wrap;
+    tab.lockBanner = lockBanner;
     tab.transferPaneEl = transferPane;
     tab.baseTarget = this._makeBaseTarget(tab);
     tab.activeTarget = tab.baseTarget;
@@ -180,6 +202,61 @@
     });
   };
 
+  TerminalTabs.prototype._connectionNeedsVault = function (c) {
+    if (!c) return false;
+    if (c.inVault || c.requiresVault) return true;
+    var app = this.app;
+    return !!(c.id && app && typeof app.connectionNeedsVaultById === 'function' && app.connectionNeedsVaultById(c.id));
+  };
+
+  TerminalTabs.prototype._targetNeedsVault = function (target) {
+    if (!target) return false;
+    return !!(target.requiresVault || this._connectionNeedsVault(target.connection));
+  };
+
+  TerminalTabs.prototype._tabNeedsVault = function (tab) {
+    if (!tab) return false;
+    if (this._connectionNeedsVault(tab.connection)) return true;
+    if (this._targetNeedsVault(tab.baseTarget)) return true;
+    if (this._targetNeedsVault(tab.activeTarget)) return true;
+    var stack = tab.sshStack || [];
+    for (var i = 0; i < stack.length; i++) {
+      if (this._targetNeedsVault(stack[i])) return true;
+    }
+    return !!(tab._sftp && tab._sftp.requiresVault);
+  };
+
+  TerminalTabs.prototype._isVaultLocked = function () {
+    var app = this.app;
+    return !!(app && app.vaultStatus && app.vaultStatus.vaultLocked);
+  };
+
+  TerminalTabs.prototype._isTabVaultLocked = function (tab) {
+    return !!(this._isVaultLocked() && this._tabNeedsVault(tab));
+  };
+
+  TerminalTabs.prototype._notifyLockedInput = function (tab) {
+    var now = Date.now();
+    if (tab && tab._lockInputNoticeAt && now - tab._lockInputNoticeAt < 1500) return;
+    if (tab) tab._lockInputNoticeAt = now;
+    UI.toast('保险箱已锁定，请先解锁后再输入', 'info', 2000);
+  };
+
+  TerminalTabs.prototype._refreshTabVaultLockBanner = function (tab) {
+    if (!tab || tab.disposed || !tab.lockBanner) return;
+    var show = !!(tab.termId && this._isTabVaultLocked(tab));
+    if (tab._lockBannerShown === show) return;
+    tab._lockBannerShown = show;
+    tab.lockBanner.classList.toggle('hidden', !show);
+    if (tab.termWrapEl) tab.termWrapEl.classList.toggle('has-lock-banner', show);
+    this.fitTab(tab);
+  };
+
+  TerminalTabs.prototype.refreshVaultLockState = function () {
+    var self = this;
+    this.tabs.forEach(function (tab) { self._refreshTabVaultLockBanner(tab); });
+  };
+
   TerminalTabs.prototype._makeBaseTarget = function (tab) {
     var c = tab.connection || {};
     var label = c.name || ((c.username || '') + '@' + (c.host || ''));
@@ -192,6 +269,7 @@
       username: c.username || '',
       name: label,
       connection: c,
+      requiresVault: this._connectionNeedsVault(c),
       jump: null
     };
   };
@@ -227,6 +305,7 @@
     var base = tab.connection || {};
     var baseLabel = base.name || ((base.username || '') + '@' + (base.host || ''));
     var viaLabel = parent.nested ? ((parent.connection && parent.connection.name) || (parent.username + '@' + parent.host)) : baseLabel;
+    var requiresVault = this._targetNeedsVault(parent) || !!(saved && this._connectionNeedsVault(saved));
     var pseudo = {
       id: savedId,
       name: (saved && saved.name) || (username + '@' + host),
@@ -236,14 +315,16 @@
       authType: saved ? (saved.authType || 'password') : 'agent',
       nested: true,
       allowPasswordRetry: true,
-      viaLabel: viaLabel
+      viaLabel: viaLabel,
+      requiresVault: requiresVault
     };
     var jump = {
       sessionId: parentSessionId,
       connectionId: savedId,
       host: host,
       port: port,
-      username: username
+      username: username,
+      requiresVault: requiresVault
     };
     return {
       nested: true,
@@ -256,6 +337,7 @@
       username: username,
       name: username + '@' + host,
       connection: pseudo,
+      requiresVault: requiresVault,
       jump: jump,
       detectionStartMs: info.startMs || 0,
       resolvedBy: info.resolvedBy || '',
@@ -309,6 +391,7 @@
     }
     if (window.App && typeof window.App.refreshTabDisplay === 'function') window.App.refreshTabDisplay(tab);
     this._updateTransferMenu(tab);
+    this._refreshTabVaultLockBanner(tab);
   };
 
   TerminalTabs.prototype._releaseNodeControl = function (tab, node) {
@@ -591,6 +674,11 @@
       UI.toast('请等待 SSH 连接成功后再打开文件传输', 'info');
       return;
     }
+    if (this._isTabVaultLocked(tab)) {
+      var app = this.app;
+      var unlocked = app && typeof app.ensureVaultUnlocked === 'function' ? await app.ensureVaultUnlocked() : false;
+      if (!unlocked || tab.disposed || this._isTabVaultLocked(tab)) return;
+    }
     var seq = (tab._openTransferSeq || 0) + 1;
     tab._openTransferSeq = seq;
     // 先立即显示面板与加载状态，远程探测在下方异步完成，避免点击后迟迟没有反应
@@ -671,7 +759,8 @@
           jump: Object.assign({}, activeTarget.jump),
           targetKey: openedKey,
           onHome: onHome,
-          onSessionReady: onSessionReady
+          onSessionReady: onSessionReady,
+          requiresVault: this._tabNeedsVault(tab)
         }
       );
     } else {
@@ -680,7 +769,8 @@
         {
           connectionId: tab.connection.id,
           targetKey: openedKey,
-          onHome: onHome
+          onHome: onHome,
+          requiresVault: this._tabNeedsVault(tab)
         }
       );
     }
@@ -788,6 +878,10 @@
     });
     term.onData(function (data) {
       if (!tab.termId || tab.disposed) return;
+      if (self._isTabVaultLocked(tab)) {
+        self._notifyLockedInput(tab);
+        return;
+      }
       // 输入只转发到 SSH 会话，不在本地缓存、解析或记录按键内容
       // 输入走 fire-and-forget 通道，避免每按一个键都等待 IPC 返回
       if (typeof window.hterm.writeTerm === 'function') {
@@ -917,6 +1011,7 @@
         tab.sessionId = data.sessionId;
         this._hideOverlay(tab);
         this._setStatus(tab, 'connected');
+        this._refreshTabVaultLockBanner(tab);
         this.fitTab(tab);
         var homeP = this._loadRemoteHome(tab);
         if (tab.pendingTransfer) {
@@ -944,6 +1039,7 @@
   TerminalTabs.prototype._fail = function (tab, err) {
     var self = this;
     tab.termId = null;
+    this._refreshTabVaultLockBanner(tab);
     this._setStatus(tab, 'error');
     var msg = (err && err.message) ? err.message : '连接失败';
     if (err && err.code === 'HOST_KEY_UNKNOWN' || err && err.code === 'HOST_KEY_CHANGED' || err && err.code === 'HOST_KEY_REVOKED') {
@@ -966,6 +1062,7 @@
       window.hterm.invoke('term:close', { termId: tab.termId }).catch(function () {});
       tab.termId = null;
     }
+    this._refreshTabVaultLockBanner(tab);
     tab.sessionId = '';
     if (!tab.term) {
       this._resetTargetState(tab);
@@ -1021,6 +1118,7 @@
     if (!tab || tab.disposed) return;
     tab.termId = null;
     tab.sessionId = '';
+    this._refreshTabVaultLockBanner(tab);
     this._closeTransfer(tab);
     this._setStatus(tab, 'closed');
     this._resetTargetState(tab);
