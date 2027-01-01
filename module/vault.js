@@ -50,8 +50,8 @@ function normalizeDataEntries(list) {
     out.push({
       id: id,
       name: typeof e.name === 'string' ? e.name : (e.name === undefined || e.name === null ? '' : String(e.name)),
-      value: typeof e.value === 'string' ? e.value : (e.value === undefined || e.value === null ? '' : String(e.value)),
       remark: typeof e.remark === 'string' ? e.remark : (e.remark === undefined || e.remark === null ? '' : String(e.remark)),
+      hasValue: !!e.hasValue,
       createdAt: typeof e.createdAt === 'string' ? e.createdAt : '',
       updatedAt: typeof e.updatedAt === 'string' ? e.updatedAt : ''
     });
@@ -63,11 +63,20 @@ function cloneDataEntry(entry) {
   return {
     id: entry.id,
     name: entry.name,
-    value: entry.value,
     remark: entry.remark,
+    hasValue: !!entry.hasValue,
     createdAt: entry.createdAt,
     updatedAt: entry.updatedAt
   };
+}
+
+function normalizeDataValues(map) {
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return {};
+  var out = {};
+  Object.keys(map).forEach(function (id) {
+    if (id && typeof map[id] === 'string') out[id] = map[id];
+  });
+  return out;
 }
 
 function dataEntryText(value, field) {
@@ -183,17 +192,44 @@ class Vault {
   }
 
   _newPayload() {
-    return { connections: [], secrets: {}, settings: {} };
+    return { connections: [], secrets: {}, settings: {}, dataEntries: [] };
   }
 
   _newVaultPayload() {
-    return { secrets: {}, dataEntries: [] };
+    return { secrets: {}, dataValues: {} };
+  }
+
+  _purgeOrphanDataValues() {
+    if (!this.vaultPayload || !this.normalPayload) return false;
+    if (!this.vaultPayload.dataValues || typeof this.vaultPayload.dataValues !== 'object') {
+      this.vaultPayload.dataValues = {};
+      return false;
+    }
+    var valid = new Set();
+    var metas = Array.isArray(this.normalPayload.dataEntries) ? this.normalPayload.dataEntries : [];
+    metas.forEach(function (m) { if (m && m.id && m.hasValue) valid.add(m.id); });
+    var values = this.vaultPayload.dataValues;
+    var changed = false;
+    Object.keys(values).forEach(function (id) {
+      if (!valid.has(id)) { delete values[id]; changed = true; }
+    });
+    return changed;
+  }
+
+  _purgeOrphanDataValuesAndWrite() {
+    if (!this.vaultPayload || !this.normalPayload) return;
+    try {
+      if (this._purgeOrphanDataValues()) this._writeFile();
+    } catch (e) {
+      MyLog.warn('purge orphan data values failed', e && e.message);
+    }
   }
 
   _writeFile() {
     if (!this.normalDek || !this.normalPayload) throw new AppError('VAULT_LOCKED', '保险箱尚未解锁');
     var vaultDoc;
     if (this.vaultDek && this.vaultPayload) {
+      this._purgeOrphanDataValues();
       var vaultWraps = this.vaultWraps && this.vaultWraps.master
         ? { master: this.vaultWraps.master }
         : { auto: this.vaultWraps && this.vaultWraps.auto ? this.vaultWraps.auto : null };
@@ -268,6 +304,7 @@ class Vault {
     payload.connections = Array.isArray(payload.connections) ? payload.connections : [];
     payload.secrets = payload.secrets && typeof payload.secrets === 'object' ? payload.secrets : {};
     payload.settings = payload.settings && typeof payload.settings === 'object' ? payload.settings : {};
+    payload.dataEntries = normalizeDataEntries(payload.dataEntries);
     return payload;
   }
 
@@ -280,7 +317,8 @@ class Vault {
     }
     if (!payload || typeof payload !== 'object') throw new AppError('VAULT_CORRUPT', '保险箱内容格式错误');
     payload.secrets = payload.secrets && typeof payload.secrets === 'object' ? payload.secrets : {};
-    payload.dataEntries = normalizeDataEntries(payload.dataEntries);
+    payload.dataValues = normalizeDataValues(payload.dataValues);
+    if ('dataEntries' in payload) delete payload.dataEntries;
     return payload;
   }
 
@@ -365,6 +403,7 @@ class Vault {
         this.vaultDek = vault.dek;
         this.vaultPayload = vault.payload;
         this.vaultUnlockMode = vault.mode;
+        this._purgeOrphanDataValuesAndWrite();
       }
     }
     return this.status();
@@ -518,6 +557,7 @@ class Vault {
         this.vaultDek = vault.dek;
         this.vaultPayload = vault.payload;
         this.vaultUnlockMode = vault.mode;
+        this._purgeOrphanDataValuesAndWrite();
       }
     }
     if (!this.normalPayload) {
@@ -548,6 +588,7 @@ class Vault {
     this.vaultPayload = dec.payload;
     this.vaultUnlockMode = 'master';
     this.lastAutoError = '';
+    this._purgeOrphanDataValuesAndWrite();
     this._scheduleMasterAutoLock();
     return this.status();
   }
@@ -560,60 +601,95 @@ class Vault {
     if (!this.vaultPayload) throw new AppError('VAULT_LOCKED', '保险箱已锁定，请输入主密码解锁');
   }
 
-  // ---------------- 数据保险箱（任意文本条目，加密保存在保险箱区） ----------------
+  // ---------------- 数据保险箱 ----------------
+  // 名称与备注保存在普通区（自动解锁，无需主密码）；值保存在保险箱区（需主密码解锁）
 
   listDataEntries() {
-    this._requireVaultUnlocked();
-    var list = Array.isArray(this.vaultPayload.dataEntries) ? this.vaultPayload.dataEntries : [];
+    this._requireUnlocked();
+    var list = Array.isArray(this.normalPayload.dataEntries) ? this.normalPayload.dataEntries : [];
     return list.map(cloneDataEntry);
   }
 
-  upsertDataEntry(input) {
+  getDataEntryValue(id) {
+    this._requireUnlocked();
     this._requireVaultUnlocked();
+    id = String(id === undefined || id === null ? '' : id).trim();
+    if (!id) throw new AppError('INVALID_ARGUMENT', '缺少条目 ID');
+    var list = Array.isArray(this.normalPayload.dataEntries) ? this.normalPayload.dataEntries : [];
+    var meta = list.find(function (e) { return e.id === id; });
+    if (!meta) throw new AppError('NOT_FOUND', '条目不存在或已被删除');
+    if (!meta.hasValue) return '';
+    var values = this.vaultPayload.dataValues && typeof this.vaultPayload.dataValues === 'object'
+      ? this.vaultPayload.dataValues
+      : {};
+    return typeof values[id] === 'string' ? values[id] : '';
+  }
+
+  upsertDataEntry(input) {
+    this._requireUnlocked();
     input = input || {};
-    if (!Array.isArray(this.vaultPayload.dataEntries)) this.vaultPayload.dataEntries = [];
+    if (!Array.isArray(this.normalPayload.dataEntries)) this.normalPayload.dataEntries = [];
+    var list = this.normalPayload.dataEntries;
     var id = input.id === undefined || input.id === null ? '' : String(input.id).trim();
     if (id.length > 128) throw new AppError('INVALID_ARGUMENT', '条目 ID 过长');
     var idx = -1;
     if (id) {
-      idx = this.vaultPayload.dataEntries.findIndex(function (e) { return e.id === id; });
+      idx = list.findIndex(function (e) { return e.id === id; });
       if (idx < 0) throw new AppError('NOT_FOUND', '条目不存在或已被删除');
     }
     var name = dataEntryText(input.name, '名称').trim();
     if (!name) throw new AppError('INVALID_ARGUMENT', '名称不能为空');
     if (name.length > DATA_NAME_MAX) throw new AppError('INVALID_ARGUMENT', '名称不能超过 ' + DATA_NAME_MAX + ' 个字符');
     if (/[\u0000-\u001f\u007f]/.test(name)) throw new AppError('INVALID_ARGUMENT', '名称不能包含控制字符');
-    var value = dataEntryText(input.value, '值');
-    if (value.length > DATA_VALUE_MAX) throw new AppError('INVALID_ARGUMENT', '值不能超过 1 MB');
     var remark = dataEntryText(input.remark, '备注');
     if (remark.length > DATA_REMARK_MAX) throw new AppError('INVALID_ARGUMENT', '备注不能超过 ' + DATA_REMARK_MAX + ' 个字符');
-    if (idx < 0 && this.vaultPayload.dataEntries.length >= DATA_ENTRY_LIMIT) {
+    var prev = idx >= 0 ? list[idx] : null;
+    var setValue = input.value !== undefined;
+    var newValue = '';
+    if (setValue) {
+      newValue = dataEntryText(input.value, '值');
+      if (newValue.length > DATA_VALUE_MAX) throw new AppError('INVALID_ARGUMENT', '值不能超过 1 MB');
+      // 写入或清除已有值时需要解锁保险箱区；新建空值条目无需解锁
+      if (newValue.length > 0 || !!(prev && prev.hasValue)) this._requireVaultUnlocked();
+    }
+    if (idx < 0 && list.length >= DATA_ENTRY_LIMIT) {
       throw new AppError('INVALID_ARGUMENT', '数据保险箱条目数量已达上限');
     }
-    var prev = idx >= 0 ? this.vaultPayload.dataEntries[idx] : null;
     var now = new Date().toISOString();
+    var entryId = prev ? prev.id : crypto.randomUUID();
+    var hasValue = setValue ? newValue.length > 0 : !!(prev && prev.hasValue);
     var entry = {
-      id: prev ? prev.id : crypto.randomUUID(),
+      id: entryId,
       name: name,
-      value: value,
       remark: remark,
+      hasValue: hasValue,
       createdAt: prev && prev.createdAt ? prev.createdAt : now,
       updatedAt: now
     };
-    if (idx >= 0) this.vaultPayload.dataEntries[idx] = entry;
-    else this.vaultPayload.dataEntries.push(entry);
+    if (idx >= 0) list[idx] = entry;
+    else list.push(entry);
+    if (setValue && this.vaultPayload) {
+      if (!this.vaultPayload.dataValues || typeof this.vaultPayload.dataValues !== 'object') {
+        this.vaultPayload.dataValues = {};
+      }
+      if (newValue.length > 0) this.vaultPayload.dataValues[entryId] = newValue;
+      else delete this.vaultPayload.dataValues[entryId];
+    }
     this._writeFile();
     return cloneDataEntry(entry);
   }
 
   deleteDataEntry(id) {
+    this._requireUnlocked();
+    // 删除需要同时移除值，未解锁保险箱区时不允许删除，避免留下孤立密文
     this._requireVaultUnlocked();
     id = String(id === undefined || id === null ? '' : id).trim();
     if (!id) throw new AppError('INVALID_ARGUMENT', '缺少条目 ID');
-    var list = Array.isArray(this.vaultPayload.dataEntries) ? this.vaultPayload.dataEntries : [];
+    var list = Array.isArray(this.normalPayload.dataEntries) ? this.normalPayload.dataEntries : [];
     var idx = list.findIndex(function (e) { return e.id === id; });
     if (idx < 0) throw new AppError('NOT_FOUND', '条目不存在或已被删除');
     list.splice(idx, 1);
+    if (this.vaultPayload && this.vaultPayload.dataValues) delete this.vaultPayload.dataValues[id];
     this._writeFile();
     return { deleted: true, id: id };
   }

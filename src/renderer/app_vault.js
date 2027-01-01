@@ -45,12 +45,12 @@
       if (status.locked) return '保险箱已锁定，内存中的凭据已清除。';
       if (isSecureLevel(status)) {
         if (status.vaultLocked) {
-          return '安全级别为安全模式：主密码用于保护保险箱中的连接。普通连接可直接打开；打开保险箱连接时才需要输入主密码解密，解锁 12 小时后自动锁定。自动锁定后，已打开的 SSH/SFTP 会话和终端历史会保留，输入与文件操作需重新解锁。';
+          return '安全级别为安全模式：主密码用于保护保险箱中的连接凭据与数据保险箱的值。普通连接以及数据保险箱的名称、备注可直接查看；打开保险箱连接、读取/修改数据保险箱的值或删除条目时才需要输入主密码解密，解锁 12 小时后自动锁定。自动锁定后，已打开的 SSH/SFTP 会话和终端历史会保留，输入与文件操作需重新解锁。';
         }
         var lockText = status.hasMaster && formatAutoLockTime(status)
           ? '下次自动锁定时间：' + formatAutoLockTime(status) + '（解锁后 12 小时）'
           : '12 小时后自动锁定';
-        return '安全级别为安全模式：保险箱已解锁，' + lockText + '；自动锁定后已打开的 SSH/SFTP 会话会保留并冻结输入。普通连接无需主密码；打开其他保险箱连接时会复用本次解锁。';
+        return '安全级别为安全模式：保险箱已解锁，' + lockText + '；自动锁定后已打开的 SSH/SFTP 会话会保留并冻结输入。普通连接以及数据保险箱的名称、备注无需主密码；读取或修改数据保险箱的值、删除条目、打开其他保险箱连接时会复用本次解锁。';
       }
       if (status.normalUnlockMode === 'safe_storage' || status.unlockMode === 'safe_storage') return '安全级别为“需加固”：未设置主密码，普通连接与保险箱均使用操作系统安全存储自动解密（' + (status.safeBackend || 'system') + '）。它只能防止凭据明文落盘，不能防御本机恶意程序；设置主密码可保护放入保险箱的连接。';
       return '安全级别为“需加固”：未设置主密码，普通连接与保险箱均使用设备绑定的 AES-256-GCM 自动解密。设备绑定只能防止凭据以明文落盘，不能替代主密码；设置主密码可保护放入保险箱的连接。';
@@ -88,7 +88,7 @@
         dataVaultBtn.disabled = normalLocked;
         dataVaultBtn.title = normalLocked
           ? '保险箱已锁定，请先解锁'
-          : '数据保险箱：加密存放任意文本，支持按名称搜索与 Ctrl+C 快速复制';
+          : '数据保险箱：名称与备注无需主密码即可查看搜索，值加密保存，复制、查看或修改值以及删除条目需解锁';
       }
       if (normalLocked) { App.selectMode = false; App.selectedConnIds = {}; }
       if (typeof App.refreshVaultLockUi === 'function') App.refreshVaultLockUi();
@@ -242,7 +242,7 @@
         cancelBtn.addEventListener('click', function () { finish(false); });
         input.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
         var content = el('div', { className: 'vault-unlock-box' }, [
-          el('div', { className: 'alert alert-info', text: '该连接已放入保险箱，需要输入主密码解密后才能打开。' }),
+          el('div', { className: 'alert alert-info', text: '保险箱已锁定，需要输入主密码解锁后才能继续。' }),
           el('label', { className: 'field' }, [el('span', { className: 'field-label', text: '主密码' }), input]),
           errEl
         ]);

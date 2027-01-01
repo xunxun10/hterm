@@ -46,9 +46,16 @@
       return !!(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable));
     }
 
-    function vaultLockedForData(status) {
+    // 普通区锁定：整个保险箱尚未解锁，无法读取条目列表（名称/备注位于自动解锁区）
+    function normalLockedForData(status) {
       status = status || App.vaultStatus;
-      return !status || !!status.locked || !!status.vaultLocked;
+      return !status || !!status.locked;
+    }
+
+    // 值锁定：主密码未解锁，条目列表仍可查看与搜索，但读取/修改值需要先解锁
+    function valueLockedForData(status) {
+      status = status || App.vaultStatus;
+      return normalLockedForData(status) || !!status.vaultLocked;
     }
 
     function findEntry(id) {
@@ -118,7 +125,8 @@
 
     function renderList() {
       if (!state) return;
-      var locked = vaultLockedForData();
+      var locked = normalLockedForData();
+      var valueLocked = valueLockedForData();
       state.searchEl.disabled = locked;
       state.newBtn.disabled = locked;
       state.listEl.innerHTML = '';
@@ -140,13 +148,16 @@
       visible.forEach(function (entry) {
         var selected = state.selectedId === entry.id;
         var remark = String(entry.remark || '').replace(/\s+/g, ' ').trim();
+        var actionHint = entry.hasValue && valueLocked
+          ? '\n双击预览（值需解锁查看），右键更多操作'
+          : '\n双击查看完整数据，右键更多操作';
         var item = el('button', {
           className: 'dv-item' + (selected ? ' selected' : ''),
           type: 'button',
           role: 'option',
           'aria-selected': selected ? 'true' : 'false',
           dataset: { id: entry.id },
-          title: entry.name + (remark ? '\n' + remark : '') + '\n双击查看完整数据，右键更多操作'
+          title: entry.name + (remark ? '\n' + remark : '') + actionHint
         }, [
           el('span', { className: 'dv-item-name', text: entry.name || '（未命名）' }),
           remark ? el('span', { className: 'dv-item-remark', text: remark }) : null
@@ -161,7 +172,7 @@
         item.addEventListener('contextmenu', function (e) {
           e.preventDefault();
           e.stopPropagation();
-          if (vaultLockedForData()) return;
+          if (normalLockedForData()) return;
           var current = findEntry(entry.id);
           if (!current) return;
           selectEntry(entry.id, { focusRow: true });
@@ -170,7 +181,7 @@
         item.addEventListener('keydown', function (e) {
           if (e.key !== 'ContextMenu' && !(e.shiftKey && e.key === 'F10')) return;
           e.preventDefault();
-          if (vaultLockedForData()) return;
+          if (normalLockedForData()) return;
           var current = findEntry(entry.id);
           if (!current) return;
           var r = item.getBoundingClientRect();
@@ -191,19 +202,52 @@
       if (opts && opts.focusRow) focusRow(id);
     }
 
+    async function fetchEntryValue(id) {
+      if (!id) return { ok: false, canceled: true };
+      if (normalLockedForData()) {
+        UI.toast('保险箱已锁定，请先解锁', 'info');
+        return { ok: false };
+      }
+      if (valueLockedForData()) {
+        var unlocked = await ctx.ensureVaultUnlocked();
+        if (!unlocked) return { ok: false, canceled: true };
+      }
+      var res = await call('data-vault:value', { id: id });
+      if (res && !res.ok && res.error && res.error.code === 'VAULT_LOCKED') {
+        var unlocked2 = await ctx.ensureVaultUnlocked();
+        if (!unlocked2) return { ok: false, canceled: true };
+        res = await call('data-vault:value', { id: id });
+      }
+      if (!res || !res.ok) {
+        UI.toast((res && res.error && res.error.message) || '读取条目值失败', 'error');
+        return { ok: false };
+      }
+      return { ok: true, value: typeof res.data === 'string' ? res.data : '' };
+    }
+
     async function copyEntryValue(entry, name) {
       if (!entry) return;
-      var text = entry.value || '';
-      var label = name || entry.name || '未命名条目';
+      if (normalLockedForData()) { UI.toast('保险箱已锁定，请先解锁', 'info'); return; }
+      var current = findEntry(entry.id) || entry;
+      var label = name || current.name || '未命名条目';
+      if (!current.hasValue) {
+        UI.toast('「' + label + '」的值为空，没有可复制的内容', 'info', 2200);
+        return;
+      }
+      var vr = await fetchEntryValue(entry.id);
+      if (!vr.ok) return;
+      var text = vr.value || '';
       if (!text) { UI.toast('「' + label + '」的值为空，没有可复制的内容', 'info', 2200); return; }
       var res = await call('clipboard:write', { text: text });
       if (!res.ok) { UI.toast((res.error && res.error.message) || '复制失败', 'error'); return; }
-      UI.toast('已复制「' + label + '」的值', 'success', 1600);
+      var latest = findEntry(entry.id);
+      var finalLabel = name || (latest && latest.name) || current.name || '未命名条目';
+      UI.toast('已复制「' + finalLabel + '」的值', 'success', 1600);
     }
 
     async function copyCurrentValue() {
       if (!state) return;
-      if (vaultLockedForData()) { UI.toast('保险箱已锁定，请先解锁', 'info'); return; }
+      if (normalLockedForData()) { UI.toast('保险箱已锁定，请先解锁', 'info'); return; }
       var entry = findEntry(state.selectedId);
       var visible = visibleEntries();
       if (!entry || !visible.some(function (x) { return x.id === entry.id; })) { UI.toast('请先点选一个条目', 'info'); return; }
@@ -211,14 +255,13 @@
     }
 
     function openEntryMenu(entry, pos) {
-      if (!state || !entry || vaultLockedForData()) return;
+      if (!state || !entry || normalLockedForData()) return;
       if (typeof ctx.openActionMenu !== 'function') return;
       var entryId = entry.id;
       ctx.openActionMenu([
         {
-          icon: '复', label: '复制', disabled: !String(entry.value || ''),
+          icon: '复', label: '复制', disabled: !entry.hasValue,
           action: function () {
-            if (vaultLockedForData()) { UI.toast('保险箱已锁定，请先解锁', 'info'); return; }
             var latest = findEntry(entryId);
             if (latest) copyEntryValue(latest);
           }
@@ -226,7 +269,6 @@
         {
           icon: '改', label: '编辑',
           action: function () {
-            if (vaultLockedForData()) { UI.toast('保险箱已锁定，请先解锁', 'info'); return; }
             var latest = findEntry(entryId);
             if (latest) showEntryEditor(latest);
           }
@@ -241,25 +283,28 @@
       if (key !== 'c' && e.code !== 'KeyC') return;
       if (document.querySelector('.modal-backdrop')) return;
       if (isEditable(document.activeElement)) return;
-      if (vaultLockedForData()) return;
+      if (normalLockedForData()) return;
       if (!findEntry(state.selectedId)) return;
       e.preventDefault();
       copyCurrentValue();
     }
 
     function showEntryPreview(entry) {
-      if (!entry) return;
+      if (!entry || normalLockedForData()) return;
       closeOverlay();
+      var entryId = entry.id;
       var nameText = entry.name || '（未命名）';
-      var valueText = entry.value || '';
       var remarkText = entry.remark || '';
+      var hasValue = !!entry.hasValue;
+      var locked = valueLockedForData();
+      var valueEl = el('pre', {
+        className: 'dv-preview-value' + ((!hasValue || locked) ? ' dv-preview-empty' : ''),
+        text: !hasValue ? '（空）' : (locked ? '（已加密，解锁后才可查看）' : '读取中…')
+      });
       var content = el('div', { className: 'dv-preview' }, [
         el('div', { className: 'dv-preview-field' }, [
           el('div', { className: 'dv-preview-label', text: '值' }),
-          el('pre', {
-            className: 'dv-preview-value' + (valueText ? '' : ' dv-preview-empty'),
-            text: valueText || '（空）'
-          })
+          valueEl
         ]),
         el('div', { className: 'dv-preview-field' }, [
           el('div', { className: 'dv-preview-label', text: '备注' }),
@@ -269,38 +314,82 @@
           })
         ])
       ]);
+      var unlockBtn = hasValue && locked
+        ? el('button', { className: 'btn', type: 'button', text: '解锁查看值', title: '输入主密码解锁后查看该条目的值' })
+        : null;
       var editBtn = el('button', { className: 'btn', type: 'button', text: '编辑', title: '编辑该条目' });
       var copyBtn = el('button', { className: 'btn', type: 'button', text: '复制值', title: '复制该条目的值' });
-      copyBtn.disabled = !valueText;
+      copyBtn.disabled = !hasValue;
       var closeBtn = el('button', { className: 'btn btn-primary', type: 'button', text: '关闭', 'data-autofocus': '' });
+      var footer = [];
+      if (unlockBtn) footer.push(unlockBtn);
+      footer.push(editBtn, copyBtn, closeBtn);
       var modal = UI.showModal({
         title: nameText,
         className: 'modal-wide',
         content: content,
-        footer: [editBtn, copyBtn, closeBtn],
+        footer: footer,
         onClose: function () {
           if (overlayModal === modal) overlayModal = null;
         }
       });
       overlayModal = modal;
+      function applyValue(text) {
+        var t = text || '';
+        valueEl.textContent = t || '（空）';
+        valueEl.classList.toggle('dv-preview-empty', !t);
+        copyBtn.disabled = !t;
+        if (unlockBtn) unlockBtn.classList.add('hidden');
+      }
+      async function refreshValue() {
+        if (!hasValue) return;
+        var vr = await fetchEntryValue(entryId);
+        if (!state || modal.closed) return;
+        if (!vr.ok) return;
+        applyValue(vr.value);
+      }
+      if (hasValue && !locked) refreshValue();
       closeBtn.addEventListener('click', function () { modal.close(); });
       editBtn.addEventListener('click', function () {
         modal.close();
-        var latest = findEntry(entry.id) || entry;
+        var latest = findEntry(entryId) || entry;
         showEntryEditor(latest);
       });
-      copyBtn.addEventListener('click', function () { copyEntryValue(entry, nameText); });
+      copyBtn.addEventListener('click', function () {
+        var latest = findEntry(entryId) || entry;
+        copyEntryValue(latest, latest.name || nameText);
+      });
+      if (unlockBtn) {
+        unlockBtn.addEventListener('click', function () {
+          unlockBtn.disabled = true;
+          refreshValue().then(function () {
+            if (unlockBtn && !unlockBtn.classList.contains('hidden')) unlockBtn.disabled = false;
+          });
+        });
+      }
     }
 
-    function showEntryEditor(entry) {
-      if (vaultLockedForData()) { UI.toast('保险箱已锁定，请先解锁', 'info'); return; }
+    async function showEntryEditor(entry) {
+      if (normalLockedForData()) { UI.toast('保险箱已锁定，请先解锁', 'info'); return; }
       closeOverlay();
       var isEdit = !!entry;
+      var entryId = isEdit ? entry.id : null;
+      var latestEntry = isEdit ? (findEntry(entryId) || entry) : null;
       var initial = {
-        name: entry ? (entry.name || '') : '',
-        value: entry ? (entry.value || '') : '',
-        remark: entry ? (entry.remark || '') : ''
+        name: latestEntry ? (latestEntry.name || '') : '',
+        value: '',
+        remark: latestEntry ? (latestEntry.remark || '') : ''
       };
+      var valueUnknown = !!(isEdit && latestEntry && latestEntry.hasValue && valueLockedForData());
+      var valueEditable = !valueUnknown;
+      if (isEdit && latestEntry && latestEntry.hasValue && !valueLockedForData()) {
+        var vr = await fetchEntryValue(entryId);
+        if (!state) return;
+        if (!vr.ok) return;
+        initial.value = vr.value || '';
+      }
+      if (!state) return;
+      var DEFAULT_VALUE_PLACEHOLDER = '值（可存放任意文本：密码、密钥、URL、配置或说明）';
       var nameEl = el('input', {
         className: 'input', type: 'text', placeholder: '条目名称', maxlength: '200',
         autocomplete: 'off', spellcheck: 'false'
@@ -308,10 +397,15 @@
       nameEl.value = initial.name;
       var valueEl = el('textarea', {
         className: 'input dv-value mono', rows: '8',
-        placeholder: '值（可存放任意文本：密码、密钥、URL、配置或说明）',
+        placeholder: valueUnknown ? '值已加密，解锁后可查看和修改' : DEFAULT_VALUE_PLACEHOLDER,
         spellcheck: 'false', wrap: 'off', maxlength: String(1024 * 1024)
       });
       valueEl.value = initial.value;
+      if (valueUnknown) {
+        valueEl.readOnly = true;
+        valueEl.classList.add('dv-value-locked');
+        valueEl.title = '点击“解锁编辑值”输入主密码后查看和修改值';
+      }
       var remarkEl = el('textarea', {
         className: 'input dv-remark', rows: '3', placeholder: '备注（可选）', maxlength: '4000'
       });
@@ -324,14 +418,19 @@
       var deleteBtn = isEdit
         ? el('button', { className: 'btn btn-ghost-danger', type: 'button', text: '删除', title: '删除该条目' })
         : null;
+      var unlockValueBtn = valueUnknown
+        ? el('button', { className: 'btn', type: 'button', text: '解锁编辑值', title: '输入主密码解锁后查看和修改值' })
+        : null;
       var cancelBtn = el('button', { className: 'btn', type: 'button', text: '取消' });
       var saveBtn = el('button', { className: 'btn btn-primary', type: 'button', text: '保存' });
       var footer = [];
       if (deleteBtn) footer.push(deleteBtn);
+      if (unlockValueBtn) footer.push(unlockValueBtn);
       footer.push(cancelBtn, saveBtn);
       var modal;
       function isDirty() {
-        return nameEl.value !== initial.name || valueEl.value !== initial.value || remarkEl.value !== initial.remark;
+        if (nameEl.value !== initial.name || remarkEl.value !== initial.remark) return true;
+        return valueEditable && valueEl.value !== initial.value;
       }
       function closeModal() {
         if (overlayModal === modal) overlayModal = null;
@@ -356,8 +455,9 @@
           try { nameEl.focus(); } catch (e) {}
           return;
         }
-        var payload = { name: name, value: valueEl.value, remark: remarkEl.value };
-        if (isEdit && entry) payload.id = entry.id;
+        var payload = { name: name, remark: remarkEl.value };
+        if (valueEditable) payload.value = valueEl.value;
+        if (isEdit && entryId) payload.id = entryId;
         saveBtn.disabled = true;
         if (state) state.saving = true;
         var res = await call('data-vault:save', payload);
@@ -394,18 +494,20 @@
         UI.toast('已保存「' + saved.name + '」', 'success', 1800);
       }
       async function remove() {
-        if (!isEdit || !entry) return;
+        if (!isEdit || !entryId) return;
+        var target = findEntry(entryId) || latestEntry;
+        if (!target) return;
         var ok = await UI.confirmDialog({
           title: '删除条目',
-          message: '确定删除「' + (entry.name || '未命名条目') + '」？',
-          detail: '删除后该条目将从加密保险箱中移除，且无法恢复。',
+          message: '确定删除「' + (target.name || '未命名条目') + '」？',
+          detail: '删除后该条目的名称、备注与值都会被移除，且无法恢复。',
           confirmText: '删除',
           danger: true
         });
         if (!ok || !state) return;
         if (state) state.saving = true;
         if (deleteBtn) deleteBtn.disabled = true;
-        var res = await call('data-vault:delete', { id: entry.id });
+        var res = await call('data-vault:delete', { id: target.id });
         if (res && !res.ok && res.error && res.error.code === 'VAULT_LOCKED') {
           var unlocked = await ctx.ensureVaultUnlocked();
           if (!unlocked) {
@@ -413,7 +515,7 @@
             await finishSaving();
             return;
           }
-          res = await call('data-vault:delete', { id: entry.id });
+          res = await call('data-vault:delete', { id: target.id });
         }
         await finishSaving();
         if (deleteBtn) deleteBtn.disabled = false;
@@ -426,13 +528,13 @@
           await loadEntries();
           if (!state) return;
         }
-        state.entries = state.entries.filter(function (x) { return x.id !== entry.id; });
-        if (state.selectedId === entry.id) state.selectedId = null;
+        state.entries = state.entries.filter(function (x) { return x.id !== target.id; });
+        if (state.selectedId === target.id) state.selectedId = null;
         ensureSelectionVisible();
         if (overlayModal === modal) overlayModal = null;
         modal.close();
         renderList();
-        UI.toast('已删除「' + (entry.name || '未命名条目') + '」', 'success', 1800);
+        UI.toast('已删除「' + (target.name || '未命名条目') + '」', 'success', 1800);
       }
       modal = UI.showModal({
         title: isEdit ? '编辑条目' : '新建条目',
@@ -454,13 +556,31 @@
       cancelBtn.addEventListener('click', requestCancel);
       saveBtn.addEventListener('click', save);
       if (deleteBtn) deleteBtn.addEventListener('click', remove);
+      if (unlockValueBtn) {
+        unlockValueBtn.addEventListener('click', async function () {
+          unlockValueBtn.disabled = true;
+          var vr = await fetchEntryValue(entryId);
+          if (!state || modal.closed) return;
+          unlockValueBtn.disabled = false;
+          if (!vr.ok) return;
+          valueEditable = true;
+          initial.value = vr.value || '';
+          valueEl.value = initial.value;
+          valueEl.readOnly = false;
+          valueEl.placeholder = DEFAULT_VALUE_PLACEHOLDER;
+          valueEl.classList.remove('dv-value-locked');
+          valueEl.removeAttribute('title');
+          unlockValueBtn.classList.add('hidden');
+          try { valueEl.focus(); } catch (e) {}
+        });
+      }
     }
 
     function loadEntries() {
       if (!state) return Promise.resolve();
       if (state.loadingPromise) return state.loadingPromise;
       if (state.saving) { state.pendingReload = true; return Promise.resolve(); }
-      if (vaultLockedForData()) {
+      if (normalLockedForData()) {
         state.loadSeq = (state.loadSeq || 0) + 1;
         state.entries = [];
         state.selectedId = null;
@@ -476,7 +596,7 @@
         var res = await call('data-vault:list');
         if (!state || state.tabId !== tabId || seq !== state.loadSeq) return;
         state.loadingPromise = null;
-        if (vaultLockedForData()) {
+        if (normalLockedForData()) {
           state.entries = [];
           state.selectedId = null;
           state.loaded = false;
@@ -558,8 +678,8 @@
       var listEl = el('div', { className: 'dv-list', role: 'listbox', 'aria-label': '数据保险箱条目' });
       var lockedEl = el('div', { className: 'dv-locked hidden' }, [
         el('div', { className: 'dv-locked-icon', text: '🔒', 'aria-hidden': 'true' }),
-        el('div', { className: 'dv-locked-title', text: '数据保险箱已锁定' }),
-        el('div', { text: '主密码解锁保险箱后才能查看和编辑数据条目。' }),
+        el('div', { className: 'dv-locked-title', text: '数据保险箱尚未解锁' }),
+        el('div', { text: '需要先解锁普通保险箱才能读取条目列表。' }),
         el('button', { className: 'btn btn-primary btn-sm dv-unlock-btn', type: 'button', text: '解锁保险箱' })
       ]);
       var metaEl = el('div', { className: 'dv-list-meta' }, [countEl]);
@@ -581,13 +701,11 @@
         if (ctx.showUnlockModal) ctx.showUnlockModal(App.vaultStatus);
         return;
       }
-      var ok = await ctx.ensureVaultUnlocked();
-      if (!ok) return;
       var existing = App.tabs.find(function (t) { return t && t.type === 'datavault'; });
       if (existing) {
         App.activateTab(existing.id);
         if (state && state.tabId === existing.id) {
-          if (!state.loaded && !vaultLockedForData()) await loadEntries();
+          if (!state.loaded && !normalLockedForData()) await loadEntries();
           focusSearch();
         }
         return;
@@ -596,7 +714,7 @@
       var tab = App.addTab({
         type: 'datavault', title: '数据保险箱', icon: '◈',
         status: 'connected', closable: true,
-        tooltip: '数据保险箱 · 加密存放任意文本，支持名称搜索与 Ctrl+C 复制'
+        tooltip: '数据保险箱 · 名称与备注无需主密码即可查看搜索，值加密保存，复制、查看或修改值以及删除条目需解锁'
       });
       var ui = buildView();
       ui.viewEl.dataset.tabId = tab.id;
@@ -644,6 +762,10 @@
       });
       ui.newBtn.addEventListener('click', function () { showEntryEditor(null); });
       ui.lockedEl.querySelector('.dv-unlock-btn').addEventListener('click', async function () {
+        if (App.vaultStatus && App.vaultStatus.locked) {
+          if (ctx.showUnlockModal) ctx.showUnlockModal(App.vaultStatus);
+          return;
+        }
         var unlocked = await ctx.ensureVaultUnlocked();
         if (unlocked) await loadEntries();
       });
@@ -668,12 +790,14 @@
     }
 
     function onVaultStatusChanged(status) {
-      if (vaultLockedForData(status)) {
+      var normalLocked = normalLockedForData(status);
+      var valueLocked = valueLockedForData(status);
+      if (valueLocked) {
         closeOverlay();
         if (typeof ctx.closeActionMenu === 'function') ctx.closeActionMenu();
       }
       if (!state) return;
-      if (vaultLockedForData(status)) {
+      if (normalLocked) {
         state.loadSeq = (state.loadSeq || 0) + 1;
         state.entries = [];
         state.selectedId = null;
@@ -684,7 +808,11 @@
         renderList();
         return;
       }
-      if (!state.loaded) loadEntries();
+      if (!state.loaded) {
+        loadEntries();
+        return;
+      }
+      renderList();
     }
 
     document.addEventListener('keydown', onDocKeyDown);

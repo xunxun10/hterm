@@ -66,18 +66,26 @@ wrap('data-vault:list', async function () {
   return ctx.vault.listDataEntries();
 });
 
+wrap('data-vault:value', async function (p) {
+  ensureVault();
+  p = p || {};
+  return ctx.vault.getDataEntryValue(stringArg(p.id, '条目 ID', 128));
+});
+
 wrap('data-vault:save', async function (p) {
   ensureVault();
   p = p || {};
-  return ctx.vault.upsertDataEntry({
+  var input = {
     id: p.id === undefined || p.id === null ? '' : stringArg(p.id, '条目 ID', 128),
     name: p.name,
-    value: p.value,
     remark: p.remark
-  });
+  };
+  if (p.value !== undefined) input.value = p.value;
+  return ctx.vault.upsertDataEntry(input);
 });
 
 wrap('data-vault:delete', async function (p) {
   ensureVault();
+  p = p || {};
   return ctx.vault.deleteDataEntry(stringArg(p.id, '条目 ID', 128));
 });

@@ -760,6 +760,7 @@ input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px;
 .dv-field .field-label { margin: 0; padding-top: 6px; line-height: 1.5; }
 .dv-field > .input { width: 100%; min-width: 0; }
 .dv-edit-form .dv-value { min-height: 180px; resize: vertical; font-family: var(--mono); font-size: 12.5px; line-height: 1.65; white-space: pre; overflow: auto; }
+.dv-edit-form .dv-value-locked { opacity: 0.72; background: #22262d; resize: none; cursor: default; }
 .dv-edit-form .dv-remark { min-height: 64px; resize: vertical; font-size: 12.5px; line-height: 1.55; }
 .dv-locked {
   flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -1071,6 +1072,7 @@ body.theme-light .dv-locked-title,
 body.theme-light .dv-item-name { color: var(--text); }
 body.theme-light .dv-preview-value,
 body.theme-light .dv-preview-remark { background: #f5f8fc; border-color: #dbe6f1; color: #2b3a4f; }
+body.theme-light .dv-edit-form .dv-value-locked { background: #f5f8fc; }
 
 /* Toast */
 body.theme-light .toast { background: #ffffff; border-color: #cfdbe9; box-shadow: 0 12px 30px rgba(31, 53, 86, 0.18); }
