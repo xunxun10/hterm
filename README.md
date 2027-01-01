@@ -8,7 +8,7 @@
 <p>集成 SSH / SFTP、VNC、远程桌面与加密保险箱；面向 UOS / deepin ARM64 与 Windows。</p>
 
 <p>
-  <a href="https://github.com/xunxun10/hterm/releases"><img alt="Version" src="https://img.shields.io/badge/version-0.2.0-blue.svg" /></a>
+  <a href="https://github.com/xunxun10/hterm/releases"><img alt="Version" src="https://img.shields.io/badge/version-0.2.1-blue.svg" /></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-green.svg" /></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20(UOS%2Fdeepin%20ARM)-lightgrey.svg" />
   <img alt="Electron" src="https://img.shields.io/badge/Electron-22-47848F?logo=electron&logoColor=white" />

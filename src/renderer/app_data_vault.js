@@ -59,11 +59,26 @@
       return null;
     }
 
+    // 按“名称 + 备注”合并文本进行正则匹配；查询中的空白自动替换为 .*（忽略大小写），非法正则不匹配任何条目
+    function getSearchMatcher() {
+      var raw = state ? String(state.query || '').trim() : '';
+      if (!raw) return { regex: null, invalid: false };
+      var pattern = raw.replace(/\s+/g, '.*');
+      try {
+        return { regex: new RegExp(pattern, 'i'), invalid: false };
+      } catch (e) {
+        return { regex: null, invalid: true };
+      }
+    }
+
     function visibleEntries() {
       if (!state) return [];
-      var q = state.query;
+      var matcher = getSearchMatcher();
       var list = state.entries.filter(function (e) {
-        return !q || String(e.name || '').toLowerCase().indexOf(q) >= 0;
+        if (matcher.invalid) return false;
+        if (!matcher.regex) return true;
+        var haystack = String(e.name || '') + (e.remark ? ' ' + String(e.remark) : '');
+        return matcher.regex.test(haystack);
       });
       list.sort(function (a, b) {
         return String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN');
@@ -112,12 +127,13 @@
       state.lockedEl.classList.toggle('hidden', !locked);
       if (locked) return;
       var visible = visibleEntries();
+      var matcher = getSearchMatcher();
       var total = state.entries.length;
       state.countEl.textContent = state.query ? (visible.length + ' / ' + total + ' 条') : (total + ' 条');
       if (!visible.length) {
         state.listEl.appendChild(el('div', {
           className: 'dv-list-empty',
-          text: total ? '没有匹配名称的条目' : '暂无条目'
+          text: total ? (matcher.invalid ? '正则表达式无效' : '没有匹配的条目') : '暂无条目'
         }));
         return;
       }
@@ -130,7 +146,7 @@
           role: 'option',
           'aria-selected': selected ? 'true' : 'false',
           dataset: { id: entry.id },
-          title: entry.name + (remark ? '\n' + remark : '') + '\n双击查看完整数据'
+          title: entry.name + (remark ? '\n' + remark : '') + '\n双击查看完整数据，右键更多操作'
         }, [
           el('span', { className: 'dv-item-name', text: entry.name || '（未命名）' }),
           remark ? el('span', { className: 'dv-item-remark', text: remark }) : null
@@ -141,6 +157,25 @@
           if (document.querySelector('.modal-backdrop')) return;
           var current = findEntry(entry.id);
           if (current) showEntryPreview(current);
+        });
+        item.addEventListener('contextmenu', function (e) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (vaultLockedForData()) return;
+          var current = findEntry(entry.id);
+          if (!current) return;
+          selectEntry(entry.id, { focusRow: true });
+          openEntryMenu(current, { x: e.clientX, y: e.clientY });
+        });
+        item.addEventListener('keydown', function (e) {
+          if (e.key !== 'ContextMenu' && !(e.shiftKey && e.key === 'F10')) return;
+          e.preventDefault();
+          if (vaultLockedForData()) return;
+          var current = findEntry(entry.id);
+          if (!current) return;
+          var r = item.getBoundingClientRect();
+          selectEntry(entry.id, { focusRow: true });
+          openEntryMenu(current, { x: r.left + 18, y: r.bottom + 2 });
         });
         state.listEl.appendChild(item);
       });
@@ -173,6 +208,30 @@
       var visible = visibleEntries();
       if (!entry || !visible.some(function (x) { return x.id === entry.id; })) { UI.toast('请先点选一个条目', 'info'); return; }
       await copyEntryValue(entry);
+    }
+
+    function openEntryMenu(entry, pos) {
+      if (!state || !entry || vaultLockedForData()) return;
+      if (typeof ctx.openActionMenu !== 'function') return;
+      var entryId = entry.id;
+      ctx.openActionMenu([
+        {
+          icon: '复', label: '复制', disabled: !String(entry.value || ''),
+          action: function () {
+            if (vaultLockedForData()) { UI.toast('保险箱已锁定，请先解锁', 'info'); return; }
+            var latest = findEntry(entryId);
+            if (latest) copyEntryValue(latest);
+          }
+        },
+        {
+          icon: '改', label: '编辑',
+          action: function () {
+            if (vaultLockedForData()) { UI.toast('保险箱已锁定，请先解锁', 'info'); return; }
+            var latest = findEntry(entryId);
+            if (latest) showEntryEditor(latest);
+          }
+        }
+      ], pos);
     }
 
     function onDocKeyDown(e) {
@@ -463,8 +522,9 @@
 
     function buildView() {
       var searchEl = el('input', {
-        className: 'input dv-search', type: 'search', placeholder: '按名称搜索…',
-        autocomplete: 'off', spellcheck: 'false', 'aria-label': '按名称搜索数据保险箱条目'
+        className: 'input dv-search', type: 'search', placeholder: '搜索名称与备注（支持正则，空格匹配任意内容）…',
+        title: '按名称与备注合并文本进行正则匹配搜索，空格会自动替换为 .*',
+        autocomplete: 'off', spellcheck: 'false', 'aria-label': '按名称与备注正则搜索数据保险箱条目'
       });
       var searchIcon = el('span', { className: 'dv-search-icon', 'aria-hidden': 'true' });
       searchIcon.appendChild((function () {
@@ -551,7 +611,7 @@
 
       ui.searchEl.addEventListener('input', function () {
         if (!state) return;
-        state.query = String(ui.searchEl.value || '').trim().toLowerCase();
+        state.query = String(ui.searchEl.value || '').trim();
         ensureSelectionVisible();
         renderList();
       });
@@ -595,6 +655,7 @@
 
     function disposeDataVault() {
       closeOverlay();
+      if (typeof ctx.closeActionMenu === 'function') ctx.closeActionMenu();
       if (!state) return;
       var view = state.viewEl;
       if (view && view.parentNode) view.parentNode.removeChild(view);
@@ -607,7 +668,10 @@
     }
 
     function onVaultStatusChanged(status) {
-      if (vaultLockedForData(status)) closeOverlay();
+      if (vaultLockedForData(status)) {
+        closeOverlay();
+        if (typeof ctx.closeActionMenu === 'function') ctx.closeActionMenu();
+      }
       if (!state) return;
       if (vaultLockedForData(status)) {
         state.loadSeq = (state.loadSeq || 0) + 1;

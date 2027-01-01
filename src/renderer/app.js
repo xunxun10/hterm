@@ -96,7 +96,8 @@
     normalizeTheme: normalizeTheme, applyTheme: applyTheme,
     openConnection: openConnection, openTerminal: openTerminal,
     renderTabs: renderTabs, updateViews: updateViews,
-    processNextSshLink: processNextSshLink, closeActionMenu: closeActionMenu
+    openActionMenu: openActionMenu, closeActionMenu: closeActionMenu,
+    processNextSshLink: processNextSshLink
   };
 
   // 启动时先用本地镜像避免主题闪烁，随后以主进程 ui-state.json 为准
@@ -207,6 +208,19 @@
       cf.addEventListener('keydown', onConnFilterKeydown);
     }
     if (App.els['tabbar-transfer-btn']) App.els['tabbar-transfer-btn'].addEventListener('click', openTransferForActiveTab);
+    if (App.els.tabbar) {
+      // 标签栏溢出时，鼠标滚轮直接横向滚动标签（隐藏滚动条时仍可浏览）
+      App.els.tabbar.addEventListener('wheel', function (e) {
+        var bar = App.els.tabbar;
+        if (!bar || bar.scrollWidth <= bar.clientWidth) return;
+        var delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+        if (!delta) return;
+        if (e.deltaMode === 1) delta *= 16;
+        else if (e.deltaMode === 2) delta *= bar.clientWidth;
+        e.preventDefault();
+        bar.scrollLeft += delta;
+      }, { passive: false });
+    }
     App.els['btn-vault-pill'].addEventListener('click', function () {
       if (App.vaultStatus && App.vaultStatus.locked) showUnlockModal(App.vaultStatus);
       else if (App.vaultStatus && App.vaultStatus.hasMaster && App.vaultStatus.vaultLocked) {
@@ -222,6 +236,7 @@
     window.addEventListener('resize', debounce(function () {
       var t = App.activeTab();
       if (t && t.type === 'term') App.terminalTabs.fitActive(t.id);
+      ensureActiveTabVisible();
     }, 80));
   }
 
@@ -370,6 +385,7 @@
     requestAnimationFrame(function () {
       var t = App.activeTab();
       if (t && t.type === 'term') App.terminalTabs.fitActive(t.id);
+      ensureActiveTabVisible();
     });
   }
 
@@ -600,11 +616,34 @@
       hostEl.title = btnTitle;
       hostEl.classList.toggle('hidden', !tab.hostTail);
     }
+    if (tab.id === App.activeTabId) ensureActiveTabVisible();
   };
+
+  // 标签过多导致标签栏溢出时，保证当前激活标签始终保持在可视区域内
+  function ensureActiveTabVisible() {
+    var bar = App.els.tabbar;
+    if (!bar) return;
+    var active = bar.querySelector('.tab.active');
+    if (!active) return;
+    var barRect = bar.getBoundingClientRect();
+    var tabRect = active.getBoundingClientRect();
+    if (!barRect.width || !tabRect.width) return;
+    var cs = window.getComputedStyle(bar);
+    var padLeft = parseFloat(cs.paddingLeft) || 0;
+    var padRight = parseFloat(cs.paddingRight) || 0;
+    var viewLeft = barRect.left + padLeft;
+    var viewRight = barRect.right - padRight;
+    if (tabRect.left < viewLeft) {
+      bar.scrollLeft = Math.max(0, bar.scrollLeft - (viewLeft - tabRect.left));
+    } else if (tabRect.right > viewRight) {
+      bar.scrollLeft += tabRect.right - viewRight;
+    }
+  }
 
   function renderTabs() {
     var bar = App.els.tabbar;
     if (!bar) return;
+    var prevScrollLeft = bar.scrollLeft;
     bar.innerHTML = '';
     App.tabs.forEach(function (tab) {
       var active = tab.id === App.activeTabId;
@@ -641,6 +680,8 @@
       bar.appendChild(btn);
     });
     bar.appendChild(el('button', { className: 'tab-new', type: 'button', title: '新建连接', text: '+', onclick: function () { openConnectionDialog(null); } }));
+    bar.scrollLeft = prevScrollLeft;
+    ensureActiveTabVisible();
     App.updateTabbarTransfer();
   }
 

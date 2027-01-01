@@ -76,6 +76,49 @@ function require_modules() {
   fi
 }
 
+# 构建前停止本项目已启动的开发版 Electron 或已打包目录版 HTerm 进程，避免 Windows 文件占用导致构建失败
+function stop_running_processes() {
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+      local root_win
+      root_win=$(cygpath -w "$S_DIR" 2>/dev/null || echo "$S_DIR")
+      local stopped
+      stopped=$(HTerm_ROOT="$root_win" powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '
+        $root = $env:HTerm_ROOT.TrimEnd("\")
+        $procs = @(Get-CimInstance Win32_Process | Where-Object {
+          ($_.Name -ieq "HTerm.exe" -or $_.Name -ieq "electron.exe") -and
+          $_.ExecutablePath -and
+          $_.ExecutablePath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)
+        })
+        foreach ($p in $procs) {
+          try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        $deadline = (Get-Date).AddSeconds(3)
+        do {
+          Start-Sleep -Milliseconds 150
+          $left = @(Get-CimInstance Win32_Process | Where-Object {
+            ($_.Name -ieq "HTerm.exe" -or $_.Name -ieq "electron.exe") -and
+            $_.ExecutablePath -and
+            $_.ExecutablePath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)
+          })
+          foreach ($p in $left) {
+            try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+          }
+        } while ($left.Count -gt 0 -and (Get-Date) -lt $deadline)
+        Write-Output $procs.Count
+      ' 2>/dev/null) || true
+      stopped=$(printf '%s' "$stopped" | tr -d '\r\n')
+      if [ -n "$stopped" ] && [ "$stopped" -gt 0 ] 2>/dev/null; then
+        Info "已自动停止 $stopped 个已启动的 HTerm / Electron 进程"
+      fi
+      ;;
+    Linux)
+      pkill -f "$S_DIR/dist/linux-arm64-unpacked" >/dev/null 2>&1 || true
+      pkill -f "$S_DIR/node_modules/electron/dist/electron" >/dev/null 2>&1 || true
+      ;;
+  esac
+}
+
 function cmd_run() {
   require_modules
   Info "启动 Electron 开发模式..."
@@ -144,6 +187,7 @@ function cmd_new() {
 function cmd_build() {
   local t_start=$(date +%s)
   require_modules
+  stop_running_processes
   local target
   target=$(target_name)
   if [ "$target" = "unknown" ]; then
