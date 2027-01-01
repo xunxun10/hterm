@@ -83,8 +83,16 @@
       if (newTop) newTop.disabled = normalLocked;
       var selectBtn = App.els['btn-select-conn'];
       if (selectBtn) selectBtn.disabled = normalLocked;
+      var dataVaultBtn = App.els['btn-data-vault'];
+      if (dataVaultBtn) {
+        dataVaultBtn.disabled = normalLocked;
+        dataVaultBtn.title = normalLocked
+          ? '保险箱已锁定，请先解锁'
+          : '数据保险箱：加密存放任意文本，支持按名称搜索与 Ctrl+C 快速复制';
+      }
       if (normalLocked) { App.selectMode = false; App.selectedConnIds = {}; }
       if (typeof App.refreshVaultLockUi === 'function') App.refreshVaultLockUi();
+      if (typeof ctx.onVaultStatusChanged === 'function') ctx.onVaultStatusChanged(status);
     }
 
     async function onUnlocked(status, opts) {
@@ -105,6 +113,7 @@
     }
 
     function resetWorkspace() {
+      if (typeof ctx.disposeDataVault === 'function') ctx.disposeDataVault();
       App.terminalTabs.disposeAll();
       App.sftpTabs.disposeAll();
       App.tabs = [{ id: 'welcome', type: 'welcome', title: '欢迎', icon: '◆', closable: false, status: '' }];

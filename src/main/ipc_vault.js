@@ -58,3 +58,26 @@ wrap('vault:remove-master', async function (p) {
   ensureUnlocked();
   return await ctx.vault.removeMasterPassword(p.currentPassword || '');
 });
+
+// ==================== 数据保险箱 ====================
+
+wrap('data-vault:list', async function () {
+  ensureVault();
+  return ctx.vault.listDataEntries();
+});
+
+wrap('data-vault:save', async function (p) {
+  ensureVault();
+  p = p || {};
+  return ctx.vault.upsertDataEntry({
+    id: p.id === undefined || p.id === null ? '' : stringArg(p.id, '条目 ID', 128),
+    name: p.name,
+    value: p.value,
+    remark: p.remark
+  });
+});
+
+wrap('data-vault:delete', async function (p) {
+  ensureVault();
+  return ctx.vault.deleteDataEntry(stringArg(p.id, '条目 ID', 128));
+});

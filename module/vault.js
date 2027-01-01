@@ -32,6 +32,49 @@ const MIN_MASTER_LEN = 8;
 const DEFAULT_MASTER_AUTO_LOCK_MS = 12 * 60 * 60 * 1000;
 const PROTOCOLS = ['ssh', 'vnc', 'rdp'];
 const DEFAULT_PORTS = { ssh: 22, vnc: 5900, rdp: 3389 };
+const DATA_ENTRY_LIMIT = 5000;
+const DATA_NAME_MAX = 200;
+const DATA_VALUE_MAX = 1024 * 1024;
+const DATA_REMARK_MAX = 4000;
+
+function normalizeDataEntries(list) {
+  if (!Array.isArray(list)) return [];
+  var out = [];
+  var seen = new Set();
+  for (var i = 0; i < list.length; i++) {
+    var e = list[i];
+    if (!e || typeof e !== 'object') continue;
+    var id = typeof e.id === 'string' ? e.id : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id: id,
+      name: typeof e.name === 'string' ? e.name : (e.name === undefined || e.name === null ? '' : String(e.name)),
+      value: typeof e.value === 'string' ? e.value : (e.value === undefined || e.value === null ? '' : String(e.value)),
+      remark: typeof e.remark === 'string' ? e.remark : (e.remark === undefined || e.remark === null ? '' : String(e.remark)),
+      createdAt: typeof e.createdAt === 'string' ? e.createdAt : '',
+      updatedAt: typeof e.updatedAt === 'string' ? e.updatedAt : ''
+    });
+  }
+  return out;
+}
+
+function cloneDataEntry(entry) {
+  return {
+    id: entry.id,
+    name: entry.name,
+    value: entry.value,
+    remark: entry.remark,
+    createdAt: entry.createdAt,
+    updatedAt: entry.updatedAt
+  };
+}
+
+function dataEntryText(value, field) {
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string') throw new AppError('INVALID_ARGUMENT', field + '格式错误');
+  return value;
+}
 
 function normalizeProtocol(value, fallback) {
   var p = String(value === undefined || value === null || value === '' ? (fallback || 'ssh') : value).trim().toLowerCase();
@@ -144,7 +187,7 @@ class Vault {
   }
 
   _newVaultPayload() {
-    return { secrets: {} };
+    return { secrets: {}, dataEntries: [] };
   }
 
   _writeFile() {
@@ -237,6 +280,7 @@ class Vault {
     }
     if (!payload || typeof payload !== 'object') throw new AppError('VAULT_CORRUPT', '保险箱内容格式错误');
     payload.secrets = payload.secrets && typeof payload.secrets === 'object' ? payload.secrets : {};
+    payload.dataEntries = normalizeDataEntries(payload.dataEntries);
     return payload;
   }
 
@@ -514,6 +558,64 @@ class Vault {
 
   _requireVaultUnlocked() {
     if (!this.vaultPayload) throw new AppError('VAULT_LOCKED', '保险箱已锁定，请输入主密码解锁');
+  }
+
+  // ---------------- 数据保险箱（任意文本条目，加密保存在保险箱区） ----------------
+
+  listDataEntries() {
+    this._requireVaultUnlocked();
+    var list = Array.isArray(this.vaultPayload.dataEntries) ? this.vaultPayload.dataEntries : [];
+    return list.map(cloneDataEntry);
+  }
+
+  upsertDataEntry(input) {
+    this._requireVaultUnlocked();
+    input = input || {};
+    if (!Array.isArray(this.vaultPayload.dataEntries)) this.vaultPayload.dataEntries = [];
+    var id = input.id === undefined || input.id === null ? '' : String(input.id).trim();
+    if (id.length > 128) throw new AppError('INVALID_ARGUMENT', '条目 ID 过长');
+    var idx = -1;
+    if (id) {
+      idx = this.vaultPayload.dataEntries.findIndex(function (e) { return e.id === id; });
+      if (idx < 0) throw new AppError('NOT_FOUND', '条目不存在或已被删除');
+    }
+    var name = dataEntryText(input.name, '名称').trim();
+    if (!name) throw new AppError('INVALID_ARGUMENT', '名称不能为空');
+    if (name.length > DATA_NAME_MAX) throw new AppError('INVALID_ARGUMENT', '名称不能超过 ' + DATA_NAME_MAX + ' 个字符');
+    if (/[\u0000-\u001f\u007f]/.test(name)) throw new AppError('INVALID_ARGUMENT', '名称不能包含控制字符');
+    var value = dataEntryText(input.value, '值');
+    if (value.length > DATA_VALUE_MAX) throw new AppError('INVALID_ARGUMENT', '值不能超过 1 MB');
+    var remark = dataEntryText(input.remark, '备注');
+    if (remark.length > DATA_REMARK_MAX) throw new AppError('INVALID_ARGUMENT', '备注不能超过 ' + DATA_REMARK_MAX + ' 个字符');
+    if (idx < 0 && this.vaultPayload.dataEntries.length >= DATA_ENTRY_LIMIT) {
+      throw new AppError('INVALID_ARGUMENT', '数据保险箱条目数量已达上限');
+    }
+    var prev = idx >= 0 ? this.vaultPayload.dataEntries[idx] : null;
+    var now = new Date().toISOString();
+    var entry = {
+      id: prev ? prev.id : crypto.randomUUID(),
+      name: name,
+      value: value,
+      remark: remark,
+      createdAt: prev && prev.createdAt ? prev.createdAt : now,
+      updatedAt: now
+    };
+    if (idx >= 0) this.vaultPayload.dataEntries[idx] = entry;
+    else this.vaultPayload.dataEntries.push(entry);
+    this._writeFile();
+    return cloneDataEntry(entry);
+  }
+
+  deleteDataEntry(id) {
+    this._requireVaultUnlocked();
+    id = String(id === undefined || id === null ? '' : id).trim();
+    if (!id) throw new AppError('INVALID_ARGUMENT', '缺少条目 ID');
+    var list = Array.isArray(this.vaultPayload.dataEntries) ? this.vaultPayload.dataEntries : [];
+    var idx = list.findIndex(function (e) { return e.id === id; });
+    if (idx < 0) throw new AppError('NOT_FOUND', '条目不存在或已被删除');
+    list.splice(idx, 1);
+    this._writeFile();
+    return { deleted: true, id: id };
   }
 
   _snapshotVaultState() {

@@ -69,9 +69,13 @@
     return true;
   }
 
-  function rememberLocalPath(p, isDownloadDir) {
+  function rememberLocalPath(p, kind) {
     if (!p) return Promise.resolve();
-    return window.hterm.invoke('local:remember-path', { path: p, downloadDir: !!isDownloadDir }).then(function (res) {
+    return window.hterm.invoke('local:remember-path', {
+      path: p,
+      downloadDir: kind === 'download',
+      uploadDir: kind === 'upload'
+    }).then(function (res) {
       if (res && res.ok && Array.isArray(res.data) && window.App) window.App.recentLocalPaths = res.data.slice(0, 5);
     }, function () {});
   }
@@ -115,7 +119,7 @@
       var settled = false;
       var m = null;
       var app = window.App || {};
-      var current = opts.startDir || (isUpload ? app.lastLocalPickDir : app.lastDownloadDir) || localHome() || '';
+      var current = opts.startDir || (isUpload ? app.lastUploadDir : app.lastDownloadDir) || localHome() || '';
       var entries = [];
       var roots = [];
       var parent = null;
@@ -269,7 +273,7 @@
         roots = Array.isArray(d.roots) ? d.roots : [];
         entries = Array.isArray(d.entries) ? d.entries : [];
         selected.clear();
-        if (window.App && isUpload) window.App.lastLocalPickDir = current;
+        if (window.App && isUpload) window.App.lastUploadDir = current;
         renderShortcuts();
         renderList();
       }
@@ -280,8 +284,9 @@
           settled = true;
           var paths = Array.from(selected);
           var dirToRemember = current;
+          if (window.App) window.App.lastUploadDir = dirToRemember;
           m.close();
-          rememberLocalPath(dirToRemember, false).then(function () { resolve(paths); });
+          rememberLocalPath(dirToRemember, 'upload').then(function () { resolve(paths); });
           return;
         }
         if (loading || loadErr || !current) return;
@@ -300,7 +305,7 @@
         settled = true;
         if (window.App) window.App.lastDownloadDir = current;
         m.close();
-        rememberLocalPath(current, true).then(function () { resolve(result); });
+        rememberLocalPath(current, 'download').then(function () { resolve(result); });
       }
 
       cancelBtn.addEventListener('click', function () { m.close(); });
@@ -376,7 +381,7 @@
     return openLocalPicker({
       mode: 'upload',
       title: '上传到 ' + (targetDir || '/'),
-      startDir: app.lastLocalPickDir || localHome()
+      startDir: app.lastUploadDir || localHome()
     });
   }
 
@@ -548,6 +553,7 @@
       connecting: false,
       disposed: false,
       status: 'connecting',
+      _onlineWaiters: [],
       prevRemotePath: remotePath || '',
       remoteHome: '',
       paneStates: { remote: this._newPaneState() },
@@ -1069,6 +1075,35 @@
     if (v !== tab.paneStates.remote.path) this._navigate(tab, v);
   };
 
+  // 等待嵌入面板完成连接、目标定位和远程目录初始化
+  SftpTabs.prototype._flushOnlineWaiters = function (tab, result) {
+    var list = tab && tab._onlineWaiters;
+    if (!list || !list.length) return;
+    tab._onlineWaiters = [];
+    list.forEach(function (w) {
+      clearTimeout(w.timer);
+      try { w.resolve(result); } catch (e) {}
+    });
+  };
+
+  SftpTabs.prototype.waitOnline = function (tab, timeoutMs) {
+    if (!tab || tab.disposed) return Promise.resolve(null);
+    if (tab.online) return Promise.resolve(tab);
+    if (tab.status === 'error' || tab.status === 'closed') return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      var w = { resolve: resolve, timer: null };
+      w.timer = setTimeout(function () {
+        var list = tab && tab._onlineWaiters;
+        if (!list) return;
+        var idx = list.indexOf(w);
+        if (idx >= 0) list.splice(idx, 1);
+        resolve(null);
+      }, timeoutMs || 120000);
+      tab._onlineWaiters = tab._onlineWaiters || [];
+      tab._onlineWaiters.push(w);
+    });
+  };
+
   // 外部（例如终端工具栏再次点击“文件传输”）同步到指定远程目录
   SftpTabs.prototype.syncPath = function (tab, remotePath) {
     if (!tab || tab.disposed || !tab.online) return;
@@ -1224,6 +1259,8 @@
           if (tab.disposed) return;
         }
         await this._initRemote(tab);
+        if (tab.disposed) return;
+        this._flushOnlineWaiters(tab, tab);
         return;
       }
       this._failConnect(tab, '认证重试次数过多，已停止连接');
@@ -1234,6 +1271,7 @@
 
   SftpTabs.prototype._failConnect = function (tab, message) {
     tab.online = false;
+    this._flushOnlineWaiters(tab, null);
     this._setStatus(tab, 'error');
     tab.paneStates.remote.entries = [];
     tab.paneStates.remote.selected.clear();
@@ -1294,6 +1332,7 @@
     if (!tab || tab.disposed) return;
     closeMenu();
     tab.disposed = true;
+    this._flushOnlineWaiters(tab, null);
     this.tabs.delete(tab.id);
     if (tab.sftpId) {
       window.hterm.invoke('sftp:close', { sftpId: tab.sftpId }).catch(function () {});
@@ -1307,6 +1346,7 @@
     var tab = null;
     this.tabs.forEach(function (t) { if (t.sftpId === payload.sftpId) tab = t; });
     if (!tab || tab.disposed) return;
+    this._flushOnlineWaiters(tab, null);
     tab.sftpId = null;
     tab.online = false;
     tab.connecting = false;

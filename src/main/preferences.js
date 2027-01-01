@@ -38,9 +38,11 @@ function normalizeConnectionLastUsed(input) {
 
 function loadUiState() {
   ctx.lastDownloadDir = '';
+  ctx.lastUploadDir = '';
   ctx.recentLocalPaths = [];
   ctx.minimalMode = false;
   ctx.theme = 'dark';
+  ctx.terminalRightClick = 'menu';
   ctx.sshProtocolEnabled = false;
   ctx.collapsedGroups = [];
   ctx.connectionLastUsed = {};
@@ -50,9 +52,13 @@ function loadUiState() {
     if (data && typeof data.lastDownloadDir === 'string' && data.lastDownloadDir.trim()) {
       ctx.lastDownloadDir = path.resolve(data.lastDownloadDir.trim());
     }
+    if (data && typeof data.lastUploadDir === 'string' && data.lastUploadDir.trim()) {
+      ctx.lastUploadDir = path.resolve(data.lastUploadDir.trim());
+    }
     if (data) ctx.recentLocalPaths = RecentPaths.normalize(data.recentLocalPaths);
     if (data && data.minimalMode === true) ctx.minimalMode = true;
     if (data && data.theme === 'light') ctx.theme = 'light';
+    if (data && data.terminalRightClick === 'copy') ctx.terminalRightClick = 'copy';
     if (data && data.sshProtocol === true) ctx.sshProtocolEnabled = true;
     if (data && data.collapsedGroups) ctx.collapsedGroups = GroupCollapse.normalize(data.collapsedGroups);
     if (data) ctx.connectionLastUsed = normalizeConnectionLastUsed(data.connectionLastUsed);
@@ -69,9 +75,11 @@ function saveUiState() {
   try {
     fs.writeFileSync(uiStatePath(), JSON.stringify({
       lastDownloadDir: ctx.lastDownloadDir,
+      lastUploadDir: ctx.lastUploadDir,
       recentLocalPaths: RecentPaths.normalize(ctx.recentLocalPaths),
       minimalMode: !!ctx.minimalMode,
       theme: ctx.theme,
+      terminalRightClick: ctx.terminalRightClick === 'copy' ? 'copy' : 'menu',
       sshProtocol: !!ctx.sshProtocolEnabled,
       collapsedGroups: ctx.collapsedGroups,
       connectionLastUsed: normalizeConnectionLastUsed(ctx.connectionLastUsed),
@@ -200,6 +208,15 @@ function getLastDownloadDir() {
   return os.homedir();
 }
 
+function getLastUploadDir() {
+  if (ctx.lastUploadDir) {
+    try {
+      if (fs.statSync(ctx.lastUploadDir).isDirectory()) return ctx.lastUploadDir;
+    } catch (e) {}
+  }
+  return '';
+}
+
 function rememberLocalPath(dir) {
   if (typeof dir !== 'string' || !dir.trim()) return ctx.recentLocalPaths.slice();
   var resolved;
@@ -229,12 +246,26 @@ function rememberDownloadDir(dir) {
   saveUiState();
 }
 
+function rememberUploadDir(dir) {
+  if (!dir) return;
+  var resolved = path.resolve(String(dir));
+  try {
+    if (!fs.statSync(resolved).isDirectory()) resolved = path.dirname(resolved);
+    if (!fs.statSync(resolved).isDirectory()) return;
+  } catch (e) { return; }
+  if (ctx.lastUploadDir === resolved) return;
+  ctx.lastUploadDir = resolved;
+  saveUiState();
+}
+
 wrap('ui:get', async function () {
   return {
     lastDownloadDir: getLastDownloadDir(),
+    lastUploadDir: getLastUploadDir(),
     recentLocalPaths: ctx.recentLocalPaths.slice(),
     minimalMode: !!ctx.minimalMode,
     theme: ctx.theme,
+    terminalRightClick: ctx.terminalRightClick === 'copy' ? 'copy' : 'menu',
     sshProtocol: !!ctx.sshProtocolEnabled,
     sshProtocolRegistered: ctx.sshProtocolEnabled ? isSshProtocolClient() : false,
     collapsedGroups: ctx.collapsedGroups.slice(),
@@ -284,6 +315,14 @@ wrap('ui:set-theme', async function (p) {
   return { theme: ctx.theme };
 });
 
+wrap('ui:set-terminal-right-click', async function (p) {
+  var next = p && p.mode;
+  if (next !== 'menu' && next !== 'copy') throw new AppError('INVALID_ARGUMENT', '终端右键行为无效');
+  ctx.terminalRightClick = next;
+  saveUiState();
+  return { terminalRightClick: ctx.terminalRightClick };
+});
+
 module.exports = {
   loadUiState: loadUiState,
   saveUiState: saveUiState,
@@ -293,7 +332,9 @@ module.exports = {
   collectSshLinks: collectSshLinks,
   notifySshLinks: notifySshLinks,
   getLastDownloadDir: getLastDownloadDir,
+  getLastUploadDir: getLastUploadDir,
   rememberDownloadDir: rememberDownloadDir,
+  rememberUploadDir: rememberUploadDir,
   rememberLocalPath: rememberLocalPath,
   setSshProtocolClient: setSshProtocolClient,
   isSshProtocolClient: isSshProtocolClient,

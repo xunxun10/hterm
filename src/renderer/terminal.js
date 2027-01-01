@@ -104,6 +104,78 @@
     return out.join('/') || '.';
   }
 
+  // ==================== 终端右键菜单 ====================
+
+  var activeTermMenu = null;
+
+  function closeTermMenu() {
+    if (!activeTermMenu) return;
+    var m = activeTermMenu;
+    activeTermMenu = null;
+    document.removeEventListener('mousedown', m.onDocDown, true);
+    document.removeEventListener('keydown', m.onKey, true);
+    document.removeEventListener('scroll', m.onScroll, true);
+    window.removeEventListener('blur', closeTermMenu);
+    window.removeEventListener('resize', closeTermMenu);
+    if (m.el && m.el.parentNode) m.el.parentNode.removeChild(m.el);
+  }
+
+  function openTermMenu(items, x, y) {
+    closeTermMenu();
+    var menuEl = UI.el('div', { className: 'conn-menu term-menu', role: 'menu' });
+    menuEl.addEventListener('contextmenu', function (ev) { ev.preventDefault(); });
+    items.forEach(function (it) {
+      if (!it) return;
+      if (it.sep) {
+        menuEl.appendChild(UI.el('div', { className: 'conn-menu-sep' }));
+        return;
+      }
+      var btn = UI.el('button', { className: 'conn-menu-item', type: 'button', role: 'menuitem', disabled: !!it.disabled }, [
+        UI.el('span', { className: 'conn-menu-icon', text: it.icon || '' }),
+        UI.el('span', { text: it.label })
+      ]);
+      btn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        closeTermMenu();
+        if (!it.disabled && it.action) it.action();
+      });
+      menuEl.appendChild(btn);
+    });
+    document.body.appendChild(menuEl);
+    var rect = menuEl.getBoundingClientRect();
+    var vw = window.innerWidth, vh = window.innerHeight;
+    var left = x, top = y;
+    if (left + rect.width > vw - 8) left = left - rect.width;
+    if (top + rect.height > vh - 8) top = top - rect.height;
+    left = Math.max(8, Math.min(left, vw - rect.width - 8));
+    top = Math.max(8, Math.min(top, vh - rect.height - 8));
+    menuEl.style.left = Math.round(left) + 'px';
+    menuEl.style.top = Math.round(top) + 'px';
+    function onDocDown(ev) {
+      if (menuEl.contains(ev.target)) return;
+      closeTermMenu();
+    }
+    function onKey(ev) {
+      if (ev.key === 'Escape') { ev.stopPropagation(); closeTermMenu(); }
+    }
+    function onScroll(ev) {
+      if (menuEl.contains(ev.target)) return;
+      closeTermMenu();
+    }
+    var state = { el: menuEl, onDocDown: onDocDown, onKey: onKey, onScroll: onScroll };
+    activeTermMenu = state;
+    setTimeout(function () {
+      if (activeTermMenu !== state) return;
+      document.addEventListener('mousedown', onDocDown, true);
+      document.addEventListener('keydown', onKey, true);
+      document.addEventListener('scroll', onScroll, true);
+      window.addEventListener('blur', closeTermMenu);
+      window.addEventListener('resize', closeTermMenu);
+      var first = menuEl.querySelector('.conn-menu-item:not(:disabled)');
+      if (first) { try { first.focus(); } catch (e) {} }
+    }, 0);
+  }
+
   function TerminalTabs(app) {
     this.app = app;
     this.tabs = new Map();
@@ -783,6 +855,61 @@
     this._openSftpAt(tab, remotePath || '');
   };
 
+  TerminalTabs.prototype._uploadFromMenu = async function (tab) {
+    if (!tab || tab.disposed) return;
+    if (!tab.sessionId || tab.status !== 'connected') {
+      UI.toast('请等待 SSH 连接成功后再上传文件', 'info');
+      return;
+    }
+    await this._openSftpAt(tab, '');
+    if (tab.disposed || tab.status !== 'connected') return;
+    var sftpTab = tab._sftp;
+    if (!sftpTab || sftpTab.disposed) return;
+    var ready = null;
+    if (this.app && this.app.sftpTabs && typeof this.app.sftpTabs.waitOnline === 'function') {
+      try { ready = await this.app.sftpTabs.waitOnline(sftpTab); } catch (e) { ready = null; }
+    }
+    if (tab.disposed || !ready || ready.disposed || tab._sftp !== ready) return;
+    var target = this._currentTarget(tab);
+    var targetDir = (target && target.cwd) || tab.cwd || ready.remoteHome || ready.paneStates.remote.path || '/';
+    this.app.sftpTabs._pickUpload(ready, targetDir);
+  };
+
+  TerminalTabs.prototype._downloadFromMenu = async function (tab) {
+    if (!tab || tab.disposed) return;
+    if (!tab.sessionId || tab.status !== 'connected') {
+      UI.toast('请等待 SSH 连接成功后再打开文件传输', 'info');
+      return;
+    }
+    // 下载由用户在文件传输面板内选择文件后操作，菜单只负责打开并同步当前目录
+    await this._openSftpAt(tab, '');
+  };
+
+  TerminalTabs.prototype._rightClickMode = function () {
+    var app = this.app;
+    return app && app.terminalRightClick === 'copy' ? 'copy' : 'menu';
+  };
+
+  TerminalTabs.prototype._openTerminalContextMenu = function (tab, x, y) {
+    var self = this;
+    var connected = !!(tab && !tab.disposed && tab.sessionId && tab.status === 'connected');
+    openTermMenu([
+      {
+        icon: '粘', label: '粘贴', disabled: !(tab && tab.term),
+        action: function () { if (tab && !tab.disposed) self._paste(tab); }
+      },
+      { sep: true },
+      {
+        icon: '↑', label: '上传文件…', disabled: !connected,
+        action: function () { if (tab && !tab.disposed) self._uploadFromMenu(tab); }
+      },
+      {
+        icon: '↓', label: '下载文件…', disabled: !connected,
+        action: function () { if (tab && !tab.disposed) self._downloadFromMenu(tab); }
+      }
+    ], x, y);
+  };
+
   TerminalTabs.prototype._closeTransfer = function (tab) {
     if (tab._sftp) {
       try { this.app.sftpTabs.close(tab._sftp); } catch (e) {}
@@ -909,9 +1036,34 @@
     });
     tab.termHost.addEventListener('contextmenu', function (e) {
       e.preventDefault();
-      if (tab.term.hasSelection()) self._copySelection(tab, true);
-      else self._paste(tab);
+      if (tab.disposed || !tab.term) return;
+      if (self._rightClickMode() === 'copy') {
+        if (tab.term.hasSelection()) self._copySelection(tab, true);
+        else self._paste(tab);
+      } else {
+        self._openTerminalContextMenu(tab, e.clientX, e.clientY);
+      }
     });
+    // 中键粘贴：拦截浏览器自动滚动与 xterm 自带中键行为；auxclick 作为兜底，避免个别环境 mousedown 被吞
+    tab.termHost.addEventListener('mousedown', function (e) {
+      if (e.button !== 1) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (tab.disposed || !tab.term) return;
+      tab._middleDownPasted = true;
+      self._paste(tab);
+    }, true);
+    tab.termHost.addEventListener('auxclick', function (e) {
+      if (e.button !== 1) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (tab.disposed || !tab.term) return;
+      if (tab._middleDownPasted) {
+        tab._middleDownPasted = false;
+        return;
+      }
+      self._paste(tab);
+    }, true);
   };
 
   TerminalTabs.prototype._copySelection = function (tab, clear) {
@@ -922,8 +1074,29 @@
   };
 
   TerminalTabs.prototype._paste = function (tab) {
+    var self = this;
+    if (!tab || tab.disposed || !tab.term) return;
+    if (this._isTabVaultLocked(tab)) {
+      this._notifyLockedInput(tab);
+      return;
+    }
+    try { tab.term.focus(); } catch (e) {}
     window.hterm.invoke('clipboard:read', {}).then(function (res) {
-      if (res.ok && typeof res.data === 'string' && res.data.length > 0) tab.term.paste(res.data);
+      if (!res || !res.ok || tab.disposed || !tab.term) return;
+      if (self._isTabVaultLocked(tab)) {
+        self._notifyLockedInput(tab);
+        return;
+      }
+      var text = typeof res.data === 'string' ? res.data : '';
+      if (!text) {
+        // 剪贴板为空时回退到终端当前选区，兼容选中后立即中键粘贴（自动复制尚未完成）
+        try { text = tab.term.getSelection() || ''; } catch (e) { text = ''; }
+      }
+      if (!text) {
+        UI.toast('剪贴板为空，没有可粘贴的文本', 'info', 1800);
+        return;
+      }
+      tab.term.paste(text);
     }).catch(function () {});
   };
 
@@ -1078,6 +1251,7 @@
 
   TerminalTabs.prototype.close = function (tab) {
     if (tab.disposed) return;
+    closeTermMenu();
     this._closeTransfer(tab);
     tab.disposed = true;
     if (tab.autoCopyTimer) { clearTimeout(tab.autoCopyTimer); tab.autoCopyTimer = null; }
@@ -1164,6 +1338,7 @@
 
   TerminalTabs.prototype.disposeAll = function () {
     var self = this;
+    closeTermMenu();
     this.tabs.forEach(function (tab) {
       tab.disposed = true;
       if (tab.autoCopyTimer) { clearTimeout(tab.autoCopyTimer); tab.autoCopyTimer = null; }

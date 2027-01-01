@@ -4,7 +4,7 @@ const { shell, clipboard, BrowserWindow } = require('electron');
 const ctx = require('./shared');
 const MyLog = require('../../util/my_log');
 const localFs = require('../../module/local_fs');
-const { rememberLocalPath, rememberDownloadDir } = require('./preferences');
+const { rememberLocalPath, rememberDownloadDir, rememberUploadDir } = require('./preferences');
 const { openSystemTerminal } = require('../../util/system_terminal');
 
 const { wrap, stringArg, parseJumpArg, ensureUnlocked, AppError } = ctx;
@@ -94,6 +94,7 @@ wrap('local:remember-path', async function (p) {
   var dir = stringArg(p.path, '路径', 4096);
   var list = rememberLocalPath(dir);
   if (p.downloadDir) rememberDownloadDir(dir);
+  if (p.uploadDir) rememberUploadDir(dir);
   return list;
 });
 

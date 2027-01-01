@@ -24,6 +24,7 @@
   function el(tag, attrs, children) { return UI.el(tag, attrs, children); }
 
   var LOCK_ICON_SVG = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></svg>';
+  var HOME_ICON_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></svg>';
   function lockIcon(extraClass, title) {
     var span = el('span', { className: 'lock-icon-wrap' + (extraClass ? ' ' + extraClass : ''), title: title || '' });
     span.innerHTML = LOCK_ICON_SVG;
@@ -48,6 +49,7 @@
     shortcuts: [],
     recentLocalPaths: [],
     lastDownloadDir: '',
+    lastUploadDir: '',
     connections: [],
     connectionLastUsed: {},
     tabs: [{ id: 'welcome', type: 'welcome', title: '欢迎', icon: '◆', closable: false, status: '' }],
@@ -56,6 +58,7 @@
     vaultStatus: null,
     minimalMode: false,
     theme: 'dark',
+    terminalRightClick: 'menu',
     sshProtocol: false,
     sshProtocolRegistered: false,
     pendingSshLinks: [],
@@ -108,7 +111,7 @@
     var ids = ['conn-search', 'conn-list', 'btn-new-conn', 'btn-new-conn-top', 'btn-batch-conn', 'btn-select-conn', 'conn-select-bar',
       'conn-select-count', 'btn-select-all', 'btn-delete-selected', 'tabbar', 'tabbar-actions', 'tabbar-conn-filter',
       'tabbar-transfer-btn', 'tabbar-minimal-btn', 'tabbar-more-btn', 'view-container', 'view-welcome',
-      'welcome-body', 'vault-pill', 'btn-vault-pill', 'btn-minimal', 'btn-settings', 'btn-security', 'btn-lock', 'btn-open-logs', 'transfer-drawer',
+      'welcome-body', 'vault-pill', 'btn-vault-pill', 'btn-minimal', 'btn-data-vault', 'btn-settings', 'btn-security', 'btn-lock', 'btn-open-logs', 'transfer-drawer',
       'transfer-toggle', 'transfer-summary', 'transfer-badge'];
     ids.forEach(function (id) { App.els[id] = document.getElementById(id); });
 
@@ -135,6 +138,7 @@
     if (pref.ok && pref.data) {
       App.minimalMode = !!pref.data.minimalMode;
       App.theme = normalizeTheme(pref.data.theme);
+      App.terminalRightClick = normalizeTerminalRightClick(pref.data.terminalRightClick);
       App.sshProtocol = !!pref.data.sshProtocol;
       App.sshProtocolRegistered = !!pref.data.sshProtocolRegistered;
       App.collapsedGroups = {};
@@ -144,6 +148,7 @@
       App.connectionLastUsed = (pref.data.connectionLastUsed && typeof pref.data.connectionLastUsed === 'object') ? pref.data.connectionLastUsed : {};
       App.recentLocalPaths = Array.isArray(pref.data.recentLocalPaths) ? pref.data.recentLocalPaths.slice(0, 5) : [];
       App.lastDownloadDir = typeof pref.data.lastDownloadDir === 'string' ? pref.data.lastDownloadDir : '';
+      App.lastUploadDir = typeof pref.data.lastUploadDir === 'string' ? pref.data.lastUploadDir : '';
     }
     applyTheme();
     applyMinimalMode();
@@ -185,6 +190,9 @@
       App._searchText = String(e.target.value || '').trim().toLowerCase();
       if (App.selectMode) App.selectedConnIds = {};
       renderSidebar();
+    });
+    if (App.els['btn-data-vault']) App.els['btn-data-vault'].addEventListener('click', function () {
+      if (typeof ctx.openDataVault === 'function') ctx.openDataVault();
     });
     App.els['btn-settings'].addEventListener('click', function () { openSettingsModal('general'); });
     App.els['btn-security'].addEventListener('click', openSecurityModal);
@@ -292,6 +300,10 @@
     return name === 'light' ? 'light' : 'dark';
   }
 
+  function normalizeTerminalRightClick(mode) {
+    return mode === 'copy' ? 'copy' : 'menu';
+  }
+
   function applyTheme() {
     var name = normalizeTheme(App.theme);
     App.theme = name;
@@ -320,6 +332,25 @@
     applyTheme();
     call('ui:set-theme', { theme: next }).then(function (res) {
       if (!res.ok) UI.toast('保存主题皮肤失败：' + ((res.error && res.error.message) || '未知错误'), 'error');
+    });
+  };
+
+  function syncTerminalRightClickOptions(mode) {
+    var next = normalizeTerminalRightClick(mode);
+    Array.prototype.forEach.call(document.querySelectorAll('.choice-option[data-terminal-right-click]'), function (b) {
+      var on = b.dataset.terminalRightClick === next;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+  }
+
+  App.setTerminalRightClick = function (mode) {
+    var next = normalizeTerminalRightClick(mode);
+    syncTerminalRightClickOptions(next);
+    if (App.terminalRightClick === next) return;
+    App.terminalRightClick = next;
+    call('ui:set-terminal-right-click', { mode: next }).then(function (res) {
+      if (!res.ok) UI.toast('保存终端右键设置失败：' + ((res.error && res.error.message) || '未知错误'), 'error');
     });
   };
 
@@ -451,6 +482,7 @@
     var r = btn ? btn.getBoundingClientRect() : { right: 40, bottom: 40 };
     var locked = !App.vaultStatus || App.vaultStatus.locked;
     openActionMenu([
+      { icon: '数', label: '数据保险箱', disabled: !App.vaultStatus || !!App.vaultStatus.locked, action: function () { if (typeof ctx.openDataVault === 'function') ctx.openDataVault(); } },
       { icon: '设', label: '设置', action: function () { openSettingsModal('general'); } },
       { icon: '安', label: '安全设置', action: openSecurityModal },
       { icon: '锁', label: '锁定保险箱', disabled: locked || !App.vaultStatus || !App.vaultStatus.hasMaster || !!App.vaultStatus.vaultLocked, action: function () { lockVault(); } },
@@ -528,6 +560,10 @@
     if (!tab || tab.closable === false) return;
     if (tab.type === 'term') App.terminalTabs.close(tab);
     else if (tab.type === 'sftp') App.sftpTabs.close(tab);
+    else if (tab.type === 'datavault') {
+      if (typeof ctx.closeDataVaultTab === 'function') ctx.closeDataVaultTab(tab);
+      else App.removeTab(tab);
+    }
   };
 
   App.activeTab = function () {
@@ -573,8 +609,15 @@
     App.tabs.forEach(function (tab) {
       var active = tab.id === App.activeTabId;
       var btnTitle = tab.tooltip || tab.title;
+      var iconEl;
+      if (tab.type === 'welcome') {
+        iconEl = el('span', { className: 'tab-icon' });
+        iconEl.innerHTML = HOME_ICON_SVG;
+      } else {
+        iconEl = el('span', { className: 'tab-icon', text: tab.icon || '•' });
+      }
       var btn = el('div', { className: 'tab' + (active ? ' active' : '') + (tab.type === 'welcome' ? ' tab-welcome' : ''), role: 'tab', tabindex: '-1', title: btnTitle, dataset: { tabId: tab.id } }, [
-        el('span', { className: 'tab-icon', text: tab.icon || '•' }),
+        iconEl,
         el('span', { className: 'tab-title', text: tab.title }),
         tab.hostTail ? el('span', { className: 'tab-host mono', text: tab.hostTail, title: btnTitle }) : null,
         tab.type !== 'welcome' ? el('span', { className: 'tab-dot status-' + (tab.status || 'idle'), title: tab.status || '' }) : null,

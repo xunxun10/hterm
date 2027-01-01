@@ -41,6 +41,7 @@
           el('p', { className: 'hero-sub', text: 'HTerm 把 SSH 终端、远端 SFTP 文件传输、VNC 与远程桌面放在同一个应用里。连接与密码由主进程加密保存，放入保险箱的连接仅在打开时要求输入主密码解密，已保存的明文不会返回界面。' }),
           el('div', { className: 'hero-actions' }, [
             el('button', { className: 'btn btn-primary', type: 'button', text: '+ 新建连接', disabled: locked, onclick: function () { openConnectionDialog(null); } }),
+            el('button', { className: 'btn', type: 'button', text: '数据保险箱', disabled: locked, onclick: function () { if (ctx.openDataVault) ctx.openDataVault(); } }),
             el('button', { className: 'btn', type: 'button', text: '保险箱与安全设置', disabled: locked, onclick: openSecurityModal })
           ])
         ]),

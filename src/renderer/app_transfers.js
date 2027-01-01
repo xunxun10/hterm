@@ -68,12 +68,41 @@
       return Array.from(App.transferJobs.values()).sort(function (a, b) { return (b.createdAt || 0) - (a.createdAt || 0); });
     }
 
+    function jobFileNames(job) {
+      var names = [];
+      (job.sources || []).forEach(function (src) {
+        var s = String(src || '').replace(/[\\/]+$/, '');
+        if (!s) return;
+        var i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+        var name = i >= 0 ? s.slice(i + 1) : s;
+        if (name) names.push(name);
+      });
+      if (names.length === 1 && job.targetName) return [job.targetName];
+      return names;
+    }
+
+    function jobNameSummary(job) {
+      var names = jobFileNames(job);
+      if (!names.length) return '';
+      if (names.length <= 2) return names.join('、');
+      return names.slice(0, 2).join('、') + ' 等';
+    }
+
+    function jobNamesText(names, max) {
+      if (!names.length) return '';
+      if (!max || names.length <= max) return names.join('、');
+      return names.slice(0, max).join('、') + ' 等 ' + names.length + ' 个';
+    }
+
     function jobMeta(job) {
       if (job.status === 'running') {
         var remain = job.speed > 0 ? (job.totalBytes - job.doneBytes) / job.speed : Infinity;
+        var names = jobFileNames(job);
+        var current = job.currentFile ? String(job.currentFile) : '';
+        if (current && names.length === 1 && current === names[0]) current = '';
         return UI.fmtBytes(job.doneBytes) + ' / ' + UI.fmtBytes(job.totalBytes) +
           (job.speed > 0 ? ' · ' + UI.fmtBytes(job.speed) + '/s · 剩余 ' + UI.fmtDuration(remain) : '') +
-          (job.currentFile ? ' · ' + job.currentFile : '');
+          (current ? ' · ' + current : '');
       }
       if (job.status === 'done') {
         return job.filesDone + ' 个文件 · ' + UI.fmtBytes(job.totalBytes) +
@@ -90,7 +119,11 @@
     }
 
     function jobTitle(job) {
-      return (job.type === 'upload' ? '↑ 上传 ' : '↓ 下载 ') + job.sourceCount + ' 项';
+      var prefix = job.type === 'upload' ? '↑ 上传 ' : '↓ 下载 ';
+      var names = jobFileNames(job);
+      if (names.length === 1) return prefix + names[0];
+      var summary = jobNameSummary(job);
+      return prefix + job.sourceCount + ' 项' + (summary ? ' · ' + summary : '');
     }
 
     function transferSummaryText(job) {
@@ -165,6 +198,7 @@
     function buildTransferItem(job) {
       var isUpload = job.type === 'upload';
       var title = jobTitle(job);
+      var names = jobFileNames(job);
       var pct = jobPercent(job);
       var bar = el('div', { className: 'progress-bar' });
       var fill = el('div', { className: 'progress-fill ' + (job.status === 'failed' ? 'failed' : (job.status === 'done' ? 'done' : '')) });
@@ -186,9 +220,13 @@
         } }));
       }
 
-      return el('div', { className: 'transfer-item status-' + job.status, title: (isUpload ? '上传到 ' : '下载到 ') + job.targetDir }, [
+      var namesText = jobNamesText(names, 20);
+      return el('div', {
+        className: 'transfer-item status-' + job.status,
+        title: (isUpload ? '上传到 ' : '下载到 ') + job.targetDir + (namesText ? ' · ' + namesText : '')
+      }, [
         el('div', { className: 'transfer-line' }, [
-          el('strong', { className: 'transfer-title', text: title }),
+          el('strong', { className: 'transfer-title', text: title, title: namesText || title }),
           el('span', { className: 'transfer-state ' + job.status, text: statusText(job) }),
           el('span', { className: 'transfer-pct', text: Math.round(pct) + '%' }),
           bar,
@@ -212,7 +250,8 @@
       if (!job || !job.conflict || App.conflictModalJobId === job.id) return;
       App.conflictModalJobId = job.id;
       var c = job.conflict;
-      var applyAll = el('input', { type: 'checkbox' });
+      // 默认勾选：同类冲突自动沿用本次处理方式，避免批量上传/下载时反复弹窗
+      var applyAll = el('input', { type: 'checkbox', checked: true });
       var content = el('div', { className: 'conflict-box' }, [
         el('div', { className: 'alert alert-warning', text: '目标位置已存在同名' + (c.kind === 'dir' ? '文件夹' : '文件') + '，请选择本次传输的处理方式。' }),
         el('div', { className: 'kv-list' }, [
